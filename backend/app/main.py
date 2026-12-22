@@ -1,0 +1,33 @@
+"""FastAPI application entry point (Phase 1: health & readiness foundation)."""
+
+from fastapi import Depends, FastAPI
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.logging import configure_logging
+from app.db.models import Dish, Restaurant
+from app.db.session import get_db
+
+settings = get_settings()
+configure_logging(settings.log_level)
+
+app = FastAPI(
+    title=f"{settings.app_name} API",
+    version="0.1.0",
+    description="Twiggy Commerce API, MCP Server, and Genie Agent backend.",
+)
+
+
+@app.get("/health", tags=["system"])
+def health_check(db: Session = Depends(get_db)) -> dict[str, object]:
+    """Basic liveness and dataset-readiness check."""
+    restaurant_count = db.scalar(select(func.count(Restaurant.id))) or 0
+    dish_count = db.scalar(select(func.count(Dish.id))) or 0
+    return {
+        "status": "ok",
+        "service": settings.app_name,
+        "phase": 1,
+        "restaurants": restaurant_count,
+        "dishes": dish_count,
+    }

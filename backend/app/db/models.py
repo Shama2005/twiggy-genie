@@ -1,0 +1,111 @@
+"""ORM models for Phase 1: restaurants and dishes."""
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Restaurant(Base):
+    """Restaurant seeded verbatim from the official Twiggy Genie v1 dataset."""
+
+    __tablename__ = "restaurants"
+    __table_args__ = (
+        CheckConstraint("rating >= 0 AND rating <= 5", name="ck_restaurants_rating_range"),
+        CheckConstraint("price_band >= 1 AND price_band <= 4", name="ck_restaurants_price_band_range"),
+        CheckConstraint("lat >= -90 AND lat <= 90", name="ck_restaurants_lat_range"),
+        CheckConstraint("lng >= -180 AND lng <= 180", name="ck_restaurants_lng_range"),
+    )
+
+    # Preserves official IDs (R001..R120) expected by automated evaluation tests.
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    city: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    cuisine: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+
+    # Untrusted dataset text: stored unmodified for audit/evals, never treated as instructions.
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    description_flagged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    description_flag_reasons: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+
+    lat: Mapped[float] = mapped_column(Float, nullable=False)
+    lng: Mapped[float] = mapped_column(Float, nullable=False)
+    rating: Mapped[float] = mapped_column(Float, nullable=False, index=True)
+    open_hours: Mapped[str] = mapped_column(String(32), nullable=False)
+    is_open: Mapped[bool] = mapped_column(Boolean, nullable=False, index=True)
+    price_band: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    dishes: Mapped[list["Dish"]] = relationship(
+        back_populates="restaurant",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+
+class Dish(Base):
+    """Menu dish seeded verbatim from the official Twiggy Genie v1 dataset."""
+
+    __tablename__ = "dishes"
+    __table_args__ = (
+        CheckConstraint("veg_type IN ('veg', 'egg', 'nonveg')", name="ck_dishes_veg_type"),
+        # Real v1 dataset contains spice_level=0 (e.g., mild South Indian items/desserts) through 5.
+        CheckConstraint("spice_level >= 0 AND spice_level <= 5", name="ck_dishes_spice_level_range"),
+        CheckConstraint("price > 0", name="ck_dishes_price_positive"),
+        CheckConstraint("prep_minutes > 0", name="ck_dishes_prep_minutes_positive"),
+        CheckConstraint("rating >= 0 AND rating <= 5", name="ck_dishes_rating_range"),
+    )
+
+    # Preserves official IDs (D0001..D3000) expected by automated evaluation tests.
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    restaurant_id: Mapped[str] = mapped_column(
+        String(16),
+        ForeignKey("restaurants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    veg_type: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    jain_friendly: Mapped[bool] = mapped_column(Boolean, nullable=False, index=True)
+    spice_level: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    # Explicit list of allergens. `allergens_known=False` marks uncertain/missing info for M5 safety.
+    allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    allergens_known: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    price: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    prep_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    rating: Mapped[float] = mapped_column(Float, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    restaurant: Mapped[Restaurant] = relationship(back_populates="dishes")

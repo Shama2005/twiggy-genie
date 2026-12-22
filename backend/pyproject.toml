@@ -1,0 +1,10 @@
+[project]
+name = "twiggy-genie-backend"
+version = "0.1.0"
+description = "Twiggy Genie Commerce API, MCP Server, and Genie Agent backend"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v"
