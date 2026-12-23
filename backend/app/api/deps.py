@@ -1,6 +1,8 @@
-"""Shared FastAPI dependencies for authentication and user serialization."""
+"""Shared FastAPI dependencies for authentication, clock injection, and user serialization."""
 
-from fastapi import Depends, HTTPException, status
+from datetime import datetime
+
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
@@ -8,6 +10,7 @@ from app.core.security import InvalidTokenError, decode_access_token
 from app.db.models import User
 from app.db.session import get_db
 from app.schemas.auth import ProfileResponse, UserResponse
+from app.services.hours import now_ist
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -20,16 +23,9 @@ def _unauthorized(detail: str = "Authentication required.") -> HTTPException:
     )
 
 
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
-    db: Session = Depends(get_db),
-) -> User:
-    """Validate Bearer JWT and return the corresponding authenticated User row."""
-    if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
-        raise _unauthorized("Missing Bearer authentication token.")
-
+def _resolve_user_from_token(token: str, db: Session) -> User:
     try:
-        payload = decode_access_token(credentials.credentials)
+        payload = decode_access_token(token)
     except InvalidTokenError as exc:
         raise _unauthorized(str(exc)) from exc
 
@@ -39,6 +35,42 @@ def get_current_user(
         raise _unauthorized("User account not found.")
 
     return user
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    """Validate Bearer JWT and return the corresponding authenticated User row."""
+    if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
+        raise _unauthorized("Missing Bearer authentication token.")
+
+    return _resolve_user_from_token(credentials.credentials, db)
+
+
+def get_optional_current_user(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> User | None:
+    """Allow anonymous browsing when Authorization is absent; reject any invalid header with 401.
+
+    Inspects the raw Authorization header instead of relying on HTTPBearer(auto_error=False),
+    because HTTPBearer silently returns None for non-Bearer schemes such as 'Basic ...'.
+    """
+    auth_header = request.headers.get("authorization")
+    if auth_header is None:
+        return None
+
+    parts = auth_header.strip().split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+        raise _unauthorized("Invalid Authorization header. Expected 'Bearer <token>'.")
+
+    return _resolve_user_from_token(parts[1], db)
+
+
+def get_clock() -> datetime:
+    """Injectable timezone-aware IST clock dependency for deterministic tests."""
+    return now_ist()
 
 
 def serialize_user(user: User) -> UserResponse:

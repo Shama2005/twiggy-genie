@@ -1,4 +1,4 @@
-"""ORM models for Phase 1 (restaurants, dishes) and Phase 2A (users, profiles)."""
+"""ORM models for Phase 1 (restaurants, dishes), Phase 2A (users, profiles), and Phase 2B (carts)."""
 
 import uuid
 from datetime import datetime, timezone
@@ -10,13 +10,44 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
+    TypeDecorator,
+    UniqueConstraint,
+    text,
 )
+from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
+
+
+class UTCDateTime(TypeDecorator[datetime]):
+    """Store UTC timestamps portably and always return timezone-aware UTC datetimes.
+
+    SQLite strips timezone offsets from DateTime(timezone=True), returning naive
+    datetimes on read; this decorator normalizes bound values to UTC and re-attaches
+    timezone.utc on read so API serialization stays consistent with PostgreSQL.
+    """
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("UTCDateTime requires a timezone-aware datetime.")
+        return value.astimezone(timezone.utc)
+
+    def process_result_value(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
 
 def _utcnow() -> datetime:
@@ -141,6 +172,11 @@ class User(Base):
         cascade="all, delete-orphan",
         lazy="selectin",
     )
+    carts: Mapped[list["Cart"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        lazy="select",
+    )
 
 
 class Profile(Base):
@@ -180,3 +216,96 @@ class Profile(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="profile")
+
+
+class Cart(Base):
+    """User-owned shopping cart (at most one ACTIVE cart per user enforced by DB index)."""
+
+    __tablename__ = "carts"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('ACTIVE', 'ORDERED', 'CLEARED')",
+            name="ck_carts_status",
+        ),
+        CheckConstraint("version >= 1", name="ck_carts_version_positive"),
+        Index("ix_carts_user_status", "user_id", "status"),
+        # Portable partial unique index: enforces one ACTIVE cart per user on both SQLite & PostgreSQL
+        # while still permitting unlimited ORDERED / CLEARED historical carts.
+        Index(
+            "uq_carts_one_active_per_user",
+            "user_id",
+            unique=True,
+            sqlite_where=text("status = 'ACTIVE'"),
+            postgresql_where=text("status = 'ACTIVE'"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # Nullable when an active cart is empty. RESTRICT prevents deleting a restaurant referenced by a cart.
+    restaurant_id: Mapped[str | None] = mapped_column(
+        String(16),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    user: Mapped[User] = relationship(back_populates="carts")
+    restaurant: Mapped[Restaurant | None] = relationship()
+    items: Mapped[list["CartItem"]] = relationship(
+        back_populates="cart",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+
+class CartItem(Base):
+    """Line item inside a Cart. Price is never stored here; live Dish.price is authoritative."""
+
+    __tablename__ = "cart_items"
+    __table_args__ = (
+        UniqueConstraint("cart_id", "dish_id", name="uq_cart_items_cart_dish"),
+        CheckConstraint("quantity >= 1 AND quantity <= 50", name="ck_cart_items_quantity_range"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    cart_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("carts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # RESTRICT prevents deleting a dish while referenced by any cart item.
+    dish_id: Mapped[str] = mapped_column(
+        String(16),
+        ForeignKey("dishes.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    cart: Mapped[Cart] = relationship(back_populates="items")
+    dish: Mapped[Dish] = relationship()
