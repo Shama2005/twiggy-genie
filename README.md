@@ -15,7 +15,8 @@ Twiggy Genie is a food-ordering system built around three connected components:
 | Phase | Scope | Status |
 | :--- | :--- | :--- |
 | **Phase 1** | Project foundation, raw dataset preservation, validation, idempotent ingestion | Done |
-| **Phase 2** | Authentication (`POST /api/eval/token`, signup/login/profile) & Commerce API | Pending |
+| **Phase 2A** | Authentication (signup/login, Argon2id, JWT), profiles, `POST /api/eval/token` | Done |
+| **Phase 2B** | Commerce API (restaurant search + ETA, menus, carts, order preview) | Pending |
 | **Phase 3** | Order lifecycle simulator & Streamable HTTP MCP server (`/mcp`, 8 tools) | Pending |
 | **Phase 4** | Backend-enforced safety & guardrails (diet, allergens, budget, prompt injection) | Pending |
 | **Phase 5** | Genie AI agent & Next.js web interface | Pending |
@@ -90,3 +91,4 @@ python -m venv .venv
 ## AI Usage Log
 
 - **Phase 1**: Used AI pair programming (Antigravity) to inspect the raw dataset, verify schema anomalies (`spice_level=0`, prompt-injected descriptions, closed restaurants), scaffold the FastAPI/SQLAlchemy 2.0 backend foundation, build the Pydantic-validated idempotent ingestion pipeline, and write pytest verification tests.
+- **Phase 2A**: Implemented `users` and `profiles` SQLAlchemy models, Argon2id password hashing (`pwdlib`), PyJWT Bearer tokens, signup/login/profile endpoints, `POST /api/eval/token`, production secret fail-fast guard, and automated auth/isolation tests.

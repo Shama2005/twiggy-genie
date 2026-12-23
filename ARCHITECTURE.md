@@ -1,6 +1,6 @@
 # Twiggy Genie — Architecture
 
-> Status: **Phase 1 (Foundation & Dataset Ingestion)**. `restaurants` and `dishes` tables plus validated ingestion are implemented in Phase 1. User/auth, cart, confirmation, order, MCP server, and Genie Agent components below are the approved target design for Phases 2–5.
+> Status: **Phase 2A (Auth & User Profiles)**. `restaurants`, `dishes`, `users`, and `profiles` tables plus validated ingestion, Argon2id password hashing, JWT auth, profile endpoints, and `POST /api/eval/token` are implemented. Cart, confirmation, order, MCP server, and Genie Agent components below are planned for Phases 2B–5.
 
 ## 1. High-Level System Architecture
 
@@ -52,7 +52,7 @@ sequenceDiagram
 
 ## 3. Entity-Relationship Diagram
 
-Tables `RESTAURANTS` and `DISHES` are **implemented in Phase 1**. Remaining tables are **planned for Phases 2–3**.
+Tables `RESTAURANTS` and `DISHES` are **implemented in Phase 1**; `USERS` and `PROFILES` are **implemented in Phase 2A**. Remaining tables are **planned for Phases 2B–3**.
 
 ```mermaid
 erDiagram
@@ -101,22 +101,25 @@ erDiagram
     }
 
     USERS {
-        uuid id PK "[Planned Phase 2]"
-        string email UK
-        string password_hash
+        string id PK "UUID4 string [Phase 2A]"
+        string email UK "Lowercase normalized"
+        string password_hash "Argon2id hash"
         bool is_eval_user
         datetime created_at
+        datetime updated_at
     }
 
     PROFILES {
-        uuid user_id PK_FK "-> users.id [Planned Phase 2]"
+        string user_id PK_FK "-> users.id [Phase 2A]"
+        string name
         string city
         text delivery_address
-        float lat
-        float lng
+        float lat "Nullable"
+        float lng "Nullable"
         string diet "veg | jain | eggetarian | nonveg"
         json allergens
-        int default_budget "INR"
+        float default_budget "INR, >0"
+        datetime updated_at
     }
 
     CARTS {
@@ -178,7 +181,8 @@ erDiagram
 ## 4. Initial Database Schema Summary
 
 - **Implemented (Phase 1)**: `restaurants` and `dishes` in [backend/app/db/models.py](backend/app/db/models.py) with `CHECK` constraints (`rating`, `price_band`, `lat`, `lng`, `veg_type`, `spice_level` 0–5, positive `price`/`prep_minutes`), foreign key `dishes.restaurant_id -> restaurants.id` (`ON DELETE CASCADE`), and indexes on common search/filter columns (`city`, `cuisine`, `rating`, `is_open`, `price_band`, `veg_type`, `jain_friendly`, `price`).
-- **Planned (Phases 2–3)**: `users`, `profiles`, `carts`, `cart_items`, `order_confirmations`, `orders`, `order_items`, `order_status_events`.
+- **Implemented (Phase 2A)**: `users` and `profiles` in [backend/app/db/models.py](backend/app/db/models.py) using portable UUID4 `String(36)` primary keys, unique lowercase email index, Argon2id `password_hash`, `1:1` FK `profiles.user_id -> users.id` (`ON DELETE CASCADE`), `CHECK` constraints on `diet`, `default_budget > 0`, `lat`, and `lng`.
+- **Planned (Phases 2B–3)**: `carts`, `cart_items`, `order_confirmations`, `orders`, `order_items`, `order_status_events`.
   - Notice `ORDER_ITEMS` stores `dish_name_snapshot` and `unit_price_snapshot` so historical receipts never change if menu prices are later updated.
   - Notice `ORDER_CONFIRMATIONS` binds `user_id`, `cart_id`, `cart_version`, `cart_hash`, `total_amount`, `expires_at`, and `used_at` so `place_order` cannot be replayed or used after cart edits.
 

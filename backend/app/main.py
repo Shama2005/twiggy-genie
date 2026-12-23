@@ -1,22 +1,40 @@
-"""FastAPI application entry point (Phase 1: health & readiness foundation)."""
+"""FastAPI application entry point (Phase 1 foundation + Phase 2A auth & profiles)."""
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.api.routes import auth, eval as eval_routes, profile
 from app.core.config import get_settings
 from app.core.logging import configure_logging
-from app.db.models import Dish, Restaurant
-from app.db.session import get_db
+from app.db.base import Base
+from app.db.models import Dish, Profile, Restaurant, User  # noqa: F401 - register ORM models
+from app.db.session import engine, get_db
 
 settings = get_settings()
 configure_logging(settings.log_level)
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    """Ensure schema tables exist on startup without altering existing seeded rows."""
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
 app = FastAPI(
     title=f"{settings.app_name} API",
-    version="0.1.0",
+    version="0.2.0",
     description="Twiggy Commerce API, MCP Server, and Genie Agent backend.",
+    lifespan=lifespan,
 )
+
+app.include_router(auth.router)
+app.include_router(profile.router)
+app.include_router(eval_routes.router)
 
 
 @app.get("/health", tags=["system"])

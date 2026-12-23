@@ -1,5 +1,6 @@
-"""ORM models for Phase 1: restaurants and dishes."""
+"""ORM models for Phase 1 (restaurants, dishes) and Phase 2A (users, profiles)."""
 
+import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
@@ -20,6 +21,10 @@ from app.db.base import Base
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _new_uuid() -> str:
+    return str(uuid.uuid4())
 
 
 class Restaurant(Base):
@@ -109,3 +114,69 @@ class Dish(Base):
     )
 
     restaurant: Mapped[Restaurant] = relationship(back_populates="dishes")
+
+
+class User(Base):
+    """Authenticated user account (regular or freshly created evaluation user)."""
+
+    __tablename__ = "users"
+
+    # Stored as UUID4 string for identical portability across SQLite and PostgreSQL.
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    email: Mapped[str] = mapped_column(String(254), unique=True, nullable=False, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_eval_user: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    profile: Mapped["Profile"] = relationship(
+        back_populates="user",
+        uselist=False,
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+
+class Profile(Base):
+    """Per-user delivery preferences and dietary safety constraints (1:1 with User)."""
+
+    __tablename__ = "profiles"
+    __table_args__ = (
+        CheckConstraint(
+            "diet IN ('veg', 'jain', 'eggetarian', 'nonveg')",
+            name="ck_profiles_diet",
+        ),
+        CheckConstraint("default_budget > 0", name="ck_profiles_default_budget_positive"),
+        CheckConstraint("lat IS NULL OR (lat >= -90 AND lat <= 90)", name="ck_profiles_lat_range"),
+        CheckConstraint("lng IS NULL OR (lng >= -180 AND lng <= 180)", name="ck_profiles_lng_range"),
+    )
+
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    city: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    delivery_address: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    lng: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+
+    diet: Mapped[str] = mapped_column(String(16), nullable=False, default="veg")
+    allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    default_budget: Mapped[float] = mapped_column(Float, nullable=False, default=500.0)
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    user: Mapped[User] = relationship(back_populates="profile")
