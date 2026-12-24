@@ -1,7 +1,7 @@
-"""ORM models for Phase 1 (restaurants, dishes), Phase 2A (users, profiles), and Phase 2B (carts)."""
+"""ORM models for Phase 1 (restaurants, dishes), Phase 2A (users, profiles), Phase 2B (carts), and Phase 3 (orders)."""
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import (
     JSON,
@@ -52,6 +52,10 @@ class UTCDateTime(TypeDecorator[datetime]):
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _default_confirmation_expiry() -> datetime:
+    return _utcnow() + timedelta(seconds=300)
 
 
 def _new_uuid() -> str:
@@ -173,6 +177,16 @@ class User(Base):
         lazy="selectin",
     )
     carts: Mapped[list["Cart"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        lazy="select",
+    )
+    orders: Mapped[list["Order"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        lazy="select",
+    )
+    order_confirmations: Mapped[list["OrderConfirmation"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
         lazy="select",
@@ -309,3 +323,267 @@ class CartItem(Base):
 
     cart: Mapped[Cart] = relationship(back_populates="items")
     dish: Mapped[Dish] = relationship()
+
+
+class Order(Base):
+    """Immutable snapshot of a placed food order and its lifecycle state."""
+
+    __tablename__ = "orders"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
+            name="ck_orders_status",
+        ),
+        CheckConstraint("subtotal > 0", name="ck_orders_subtotal_positive"),
+        CheckConstraint("total > 0", name="ck_orders_total_positive"),
+        CheckConstraint("total = subtotal", name="ck_orders_total_matches_subtotal"),
+        CheckConstraint(
+            "eta_minutes IS NULL OR eta_minutes >= 0",
+            name="ck_orders_eta_minutes_non_negative",
+        ),
+        UniqueConstraint("source_cart_id", name="uq_orders_source_cart_id"),
+        Index("ix_orders_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    restaurant_id: Mapped[str] = mapped_column(
+        String(16),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    # Links back to the cart that produced this order (unique constraint provides the lookup index).
+    source_cart_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("carts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PLACED", index=True)
+    subtotal: Mapped[int] = mapped_column(Integer, nullable=False)
+    total: Mapped[int] = mapped_column(Integer, nullable=False)
+    eta_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    eta_basis: Mapped[str | None] = mapped_column(String(32), nullable=True, default=None)
+    delivery_address_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    delivery_city_snapshot: Mapped[str] = mapped_column(String(64), nullable=False)
+    cancelled_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True, default=None)
+    cancellation_reason: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime,
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    user: Mapped[User] = relationship(back_populates="orders")
+    restaurant: Mapped[Restaurant] = relationship()
+    source_cart: Mapped[Cart | None] = relationship()
+    items: Mapped[list["OrderItem"]] = relationship(
+        back_populates="order",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+    status_events: Mapped[list["OrderStatusEvent"]] = relationship(
+        back_populates="order",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+    confirmation: Mapped["OrderConfirmation | None"] = relationship(
+        back_populates="order",
+        uselist=False,
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class OrderItem(Base):
+    """Frozen line-item snapshot preserved even if the restaurant later edits its menu."""
+
+    __tablename__ = "order_items"
+    __table_args__ = (
+        UniqueConstraint("order_id", "dish_id", name="uq_order_items_order_dish"),
+        CheckConstraint("unit_price_snapshot > 0", name="ck_order_items_unit_price_positive"),
+        CheckConstraint("quantity >= 1 AND quantity <= 50", name="ck_order_items_quantity_range"),
+        CheckConstraint(
+            "line_total = unit_price_snapshot * quantity",
+            name="ck_order_items_line_total_matches",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    order_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    dish_id: Mapped[str] = mapped_column(
+        String(16),
+        ForeignKey("dishes.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    dish_name_snapshot: Mapped[str] = mapped_column(String(200), nullable=False)
+    unit_price_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    line_total: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=_utcnow)
+
+    order: Mapped[Order] = relationship(back_populates="items")
+    dish: Mapped[Dish] = relationship()
+
+
+class OrderConfirmation(Base):
+    """Single-use, time-limited approval record binding user consent to an exact preview."""
+
+    __tablename__ = "order_confirmations"
+    __table_args__ = (
+        CheckConstraint("cart_version >= 1", name="ck_order_confirmations_cart_version_positive"),
+        CheckConstraint("total_snapshot > 0", name="ck_order_confirmations_total_positive"),
+        CheckConstraint(
+            "(consumed_at IS NULL AND order_id IS NULL) OR "
+            "(consumed_at IS NOT NULL AND order_id IS NOT NULL)",
+            name="ck_order_confirmations_consumed_order_pair",
+        ),
+        CheckConstraint(
+            "(requires_extra_confirmation = FALSE AND high_value_challenge_hash IS NULL "
+            "AND high_value_approved_at IS NULL) OR "
+            "(requires_extra_confirmation = TRUE AND high_value_challenge_hash IS NOT NULL)",
+            name="ck_order_confirmations_high_value_approval",
+        ),
+        UniqueConstraint("token_hash", name="uq_order_confirmations_token_hash"),
+        UniqueConstraint("order_id", name="uq_order_confirmations_order_id"),
+        UniqueConstraint(
+            "high_value_challenge_hash",
+            name="uq_order_confirmations_high_value_challenge_hash",
+        ),
+        Index("ix_order_confirmations_user_expires", "user_id", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    cart_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("carts.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    cart_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Unique constraint `uq_order_confirmations_token_hash` provides the lookup index.
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    cart_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    total_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
+    requires_extra_confirmation: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+    )
+    preview_snapshot: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        UTCDateTime,
+        nullable=False,
+        default=_default_confirmation_expiry,
+        index=True,
+    )
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True, default=None)
+    # ON DELETE CASCADE keeps ck_order_confirmations_consumed_order_pair satisfied if an Order is deleted.
+    # Unique constraint `uq_order_confirmations_order_id` provides the lookup index.
+    order_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    # Unique constraint `uq_order_confirmations_high_value_challenge_hash` provides the lookup index.
+    high_value_challenge_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        default=None,
+    )
+    high_value_approved_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime,
+        nullable=True,
+        default=None,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=_utcnow)
+
+    user: Mapped[User] = relationship(back_populates="order_confirmations")
+    cart: Mapped[Cart] = relationship()
+    order: Mapped[Order | None] = relationship(back_populates="confirmation")
+
+
+class OrderStatusEvent(Base):
+    """Append-only history row enforcing valid order lifecycle transitions at the DB layer."""
+
+    __tablename__ = "order_status_events"
+    __table_args__ = (
+        CheckConstraint(
+            "previous_status IS NULL OR previous_status IN "
+            "('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
+            name="ck_order_status_events_previous_status",
+        ),
+        CheckConstraint(
+            "new_status IN "
+            "('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
+            name="ck_order_status_events_new_status",
+        ),
+        CheckConstraint(
+            "actor IN ('system', 'user', 'simulator')",
+            name="ck_order_status_events_actor",
+        ),
+        # Explicit `IS NOT NULL` avoids SQL three-valued logic (NULL OR FALSE = NULL passes CHECK!).
+        CheckConstraint(
+            "(previous_status IS NULL AND new_status = 'PLACED') "
+            "OR (previous_status IS NOT NULL AND ("
+            "  (previous_status = 'PLACED' AND new_status IN ('ACCEPTED', 'CANCELLED')) "
+            "  OR (previous_status = 'ACCEPTED' AND new_status IN ('PREPARING', 'CANCELLED')) "
+            "  OR (previous_status = 'PREPARING' AND new_status = 'OUT_FOR_DELIVERY') "
+            "  OR (previous_status = 'OUT_FOR_DELIVERY' AND new_status = 'DELIVERED')"
+            "))",
+            name="ck_order_status_events_valid_transition",
+        ),
+        UniqueConstraint(
+            "order_id",
+            "previous_status",
+            "new_status",
+            name="uq_order_status_events_order_transition",
+        ),
+        # SQL treats NULL != NULL in unique constraints, so enforce one initial event explicitly.
+        Index(
+            "uq_order_status_events_single_initial",
+            "order_id",
+            unique=True,
+            sqlite_where=text("previous_status IS NULL"),
+            postgresql_where=text("previous_status IS NULL"),
+        ),
+        Index("ix_order_status_events_order_created", "order_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    order_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    previous_status: Mapped[str | None] = mapped_column(String(24), nullable=True, default=None)
+    new_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    actor: Mapped[str] = mapped_column(String(32), nullable=False, default="system")
+    note: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=_utcnow, index=True)
+
+    order: Mapped[Order] = relationship(back_populates="status_events")

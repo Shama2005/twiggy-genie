@@ -44,6 +44,7 @@ class Settings(BaseSettings):
 
     # Order guardrails (Phase 2B Checkpoint 4+)
     high_value_budget_threshold_inr: int = Field(default=2000, gt=0)
+    confirmation_ttl_seconds: int = Field(default=300, gt=0)
 
     def resolved_dataset_dir(self) -> Path:
         """Resolve relative dataset paths against the backend directory."""
