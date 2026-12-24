@@ -1,0 +1,4 @@
+# Official Python MCP SDK (Streamable HTTP transport at /mcp)
+# Shared backend dependencies + pinned tested MCP SDK version:
+-r ../backend/requirements.txt
+mcp==1.30.0
