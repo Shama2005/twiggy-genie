@@ -28,6 +28,7 @@ from app.schemas.orders import (
     ALLOWED_ORDER_TRANSITIONS,
     CANCELLABLE_ORDER_STATUSES,
     OrderCancelRequest,
+    OrderConfirmationViewResponse,
     OrderHighValueApprovalResponse,
     OrderHighValueApproveRequest,
     OrderItemResponse,
@@ -737,13 +738,13 @@ def test_order_schemas_strictness_and_no_secret_hash_exposure() -> None:
         with pytest.raises(ValidationError):
             OrderPlaceRequest.model_validate(bad_payload)
 
-    ok_approve = OrderHighValueApproveRequest(confirmation_id="cnf_1", challenge="hvc_1")
+    ok_approve = OrderHighValueApproveRequest(confirmation_ref="ref-1", challenge="hvc_1")
     assert ok_approve.challenge == "hvc_1"
     with pytest.raises(ValidationError):
-        OrderHighValueApproveRequest.model_validate({"confirmation_id": "cnf_1"})
+        OrderHighValueApproveRequest.model_validate({"confirmation_ref": "ref-1"})
     with pytest.raises(ValidationError):
         OrderHighValueApproveRequest.model_validate(
-            {"confirmation_id": "cnf_1", "challenge": "hvc_1", "approved": True}
+            {"confirmation_ref": "ref-1", "challenge": "hvc_1", "approved": True}
         )
 
     assert OrderCancelRequest().reason is None
@@ -758,6 +759,7 @@ def test_order_schemas_strictness_and_no_secret_hash_exposure() -> None:
     for schema_cls in (
         OrderPreviewResponse,
         OrderPreviewItemResponse,
+        OrderConfirmationViewResponse,
         OrderHighValueApprovalResponse,
         OrderItemResponse,
         OrderStatusEventResponse,

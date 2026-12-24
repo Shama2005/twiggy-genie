@@ -5,6 +5,8 @@ import secrets
 from functools import lru_cache
 from pathlib import Path
 
+from urllib.parse import urlsplit
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -45,6 +47,39 @@ class Settings(BaseSettings):
     # Order guardrails (Phase 2B Checkpoint 4+)
     high_value_budget_threshold_inr: int = Field(default=2000, gt=0)
     confirmation_ttl_seconds: int = Field(default=300, gt=0)
+
+    # Browser web-session & high-value human approval settings (Phase 3 Checkpoint 2)
+    frontend_origin: str = "http://localhost:3000"
+    web_session_cookie_name: str = "twiggy_web_session"
+    web_session_expire_minutes: int = Field(default=1440, gt=0)
+    cookie_secure: bool | None = None
+
+    def resolved_frontend_origin(self) -> str:
+        """Return normalized explicit frontend origin (no trailing slash, never wildcard)."""
+        origin = (self.frontend_origin or "").strip().rstrip("/")
+        if not origin or "*" in origin:
+            raise RuntimeError("FRONTEND_ORIGIN must be an explicit origin URL (no wildcards).")
+        parsed = urlsplit(origin)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise RuntimeError(
+                f"Invalid FRONTEND_ORIGIN={self.frontend_origin!r}; expected http(s)://host[:port]."
+            )
+        if parsed.path or parsed.query or parsed.fragment:
+            raise RuntimeError(
+                f"FRONTEND_ORIGIN={self.frontend_origin!r} must not contain a path, query, or fragment."
+            )
+        if self.app_env.lower() == "production" and parsed.scheme != "https":
+            raise RuntimeError("FRONTEND_ORIGIN must use https:// in production.")
+        return origin
+
+    def resolved_cookie_secure(self) -> bool:
+        """Return cookie Secure flag (defaults to True in production, False in dev/test)."""
+        is_prod = self.app_env.lower() == "production"
+        if self.cookie_secure is None:
+            return is_prod
+        if is_prod and not self.cookie_secure:
+            raise RuntimeError("COOKIE_SECURE cannot be False in production.")
+        return bool(self.cookie_secure)
 
     def resolved_dataset_dir(self) -> Path:
         """Resolve relative dataset paths against the backend directory."""

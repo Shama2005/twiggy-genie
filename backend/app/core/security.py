@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 import jwt
 from pwdlib import PasswordHash
@@ -27,21 +27,22 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
     return _password_hasher.verify(plain_password, password_hash)
 
 
-def create_access_token(
+def _encode_typed_token(
     user_id: str,
     *,
+    token_type: Literal["access", "web_session"],
+    ttl_minutes: int,
     settings: Settings | None = None,
     expires_delta: timedelta | None = None,
 ) -> str:
-    """Issue a signed JWT access token bound to a single user ID."""
     cfg = settings or get_settings()
     now = datetime.now(timezone.utc)
-    ttl = expires_delta if expires_delta is not None else timedelta(minutes=cfg.access_token_expire_minutes)
+    ttl = expires_delta if expires_delta is not None else timedelta(minutes=ttl_minutes)
 
     payload: dict[str, Any] = {
         "sub": user_id,
         "jti": str(uuid.uuid4()),
-        "type": "access",
+        "type": token_type,
         "iat": int(now.timestamp()),
         "exp": int((now + ttl).timestamp()),
     }
@@ -52,8 +53,12 @@ def create_access_token(
     )
 
 
-def decode_access_token(token: str, *, settings: Settings | None = None) -> dict[str, Any]:
-    """Decode and strictly validate a JWT access token."""
+def _decode_typed_token(
+    token: str,
+    *,
+    expected_type: Literal["access", "web_session"],
+    settings: Settings | None = None,
+) -> dict[str, Any]:
     cfg = settings or get_settings()
     try:
         payload = jwt.decode(
@@ -65,7 +70,7 @@ def decode_access_token(token: str, *, settings: Settings | None = None) -> dict
     except jwt.PyJWTError as exc:
         raise InvalidTokenError("Invalid or expired authentication token.") from exc
 
-    if payload.get("type") != "access":
+    if payload.get("type") != expected_type:
         raise InvalidTokenError("Unexpected token type.")
 
     sub = payload.get("sub")
@@ -73,3 +78,47 @@ def decode_access_token(token: str, *, settings: Settings | None = None) -> dict
         raise InvalidTokenError("Token subject is missing or invalid.")
 
     return payload
+
+
+def create_access_token(
+    user_id: str,
+    *,
+    settings: Settings | None = None,
+    expires_delta: timedelta | None = None,
+) -> str:
+    """Issue a signed JWT access token (`type='access'`) bound to a single user ID."""
+    cfg = settings or get_settings()
+    return _encode_typed_token(
+        user_id,
+        token_type="access",
+        ttl_minutes=cfg.access_token_expire_minutes,
+        settings=cfg,
+        expires_delta=expires_delta,
+    )
+
+
+def decode_access_token(token: str, *, settings: Settings | None = None) -> dict[str, Any]:
+    """Decode and strictly validate a JWT access token (`type='access'` only)."""
+    return _decode_typed_token(token, expected_type="access", settings=settings)
+
+
+def create_web_session_token(
+    user_id: str,
+    *,
+    settings: Settings | None = None,
+    expires_delta: timedelta | None = None,
+) -> str:
+    """Issue a signed browser web-session JWT (`type='web_session'`) for HttpOnly cookies."""
+    cfg = settings or get_settings()
+    return _encode_typed_token(
+        user_id,
+        token_type="web_session",
+        ttl_minutes=cfg.web_session_expire_minutes,
+        settings=cfg,
+        expires_delta=expires_delta,
+    )
+
+
+def decode_web_session_token(token: str, *, settings: Settings | None = None) -> dict[str, Any]:
+    """Decode and strictly validate a browser web-session JWT (`type='web_session'` only)."""
+    return _decode_typed_token(token, expected_type="web_session", settings=settings)

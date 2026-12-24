@@ -44,11 +44,14 @@ class OrderPlaceRequest(BaseModel):
 
 
 class OrderHighValueApproveRequest(BaseModel):
-    """Request body for interactive browser approval of an order above the threshold."""
+    """Request body for interactive browser approval of an order above the threshold.
+
+    Uses the non-secret `confirmation_ref` UUID (never the raw `cnf_...` placement token).
+    """
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    confirmation_id: str = Field(..., min_length=1, max_length=128)
+    confirmation_ref: str = Field(..., min_length=1, max_length=64)
     challenge: str = Field(..., min_length=1, max_length=128)
 
 
@@ -92,10 +95,33 @@ class OrderPreviewResponse(BaseModel):
     eta_basis: ETABasis | None
     requires_extra_confirmation: bool
     confirmation_id: str | None = None
+    confirmation_ref: str | None = None
     expires_at: datetime | None = None
     approval_url: str | None = None
     warnings: list[str]
     validation_errors: list[str]
+
+
+class OrderConfirmationViewResponse(BaseModel):
+    """Server-authoritative confirmation summary shown on the browser approval page."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirmation_ref: str
+    cart_id: str
+    cart_version: int
+    restaurant_id: str
+    items: list[OrderPreviewItemResponse]
+    subtotal: int
+    total: int
+    delivery_address: str
+    delivery_city: str
+    eta_minutes: int | None
+    eta_basis: str | None
+    requires_extra_confirmation: bool
+    high_value_approved_at: datetime | None
+    expires_at: datetime
+    warnings: list[str]
 
 
 class OrderHighValueApprovalResponse(BaseModel):
@@ -103,7 +129,7 @@ class OrderHighValueApprovalResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    confirmation_id: str
+    confirmation_ref: str
     high_value_approved_at: datetime
     expires_at: datetime
 

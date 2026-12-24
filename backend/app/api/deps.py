@@ -6,7 +6,8 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from app.core.security import InvalidTokenError, decode_access_token
+from app.core.config import Settings, get_settings
+from app.core.security import InvalidTokenError, decode_access_token, decode_web_session_token
 from app.db.models import User
 from app.db.session import get_db
 from app.schemas.auth import ProfileResponse, UserResponse
@@ -66,6 +67,64 @@ def get_optional_current_user(
         raise _unauthorized("Invalid Authorization header. Expected 'Bearer <token>'.")
 
     return _resolve_user_from_token(parts[1], db)
+
+
+def get_web_session_user(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db),
+) -> User:
+    """Authenticate strictly via the HttpOnly `web_session` cookie (no Bearer fallback).
+
+    Rejects any request carrying an `Authorization` header with 403 so ordinary
+    API/MCP Bearer credentials can never satisfy browser-only security gates.
+    """
+    if "authorization" in request.headers:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bearer access tokens cannot be used for this browser-only endpoint.",
+        )
+
+    cookie_token = request.cookies.get(settings.web_session_cookie_name)
+    if not cookie_token:
+        raise _unauthorized("Browser session cookie required.")
+
+    try:
+        payload = decode_web_session_token(cookie_token, settings=settings)
+    except InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or expired browser session.",
+        ) from exc
+
+    user = db.get(User, payload["sub"])
+    if user is None or user.profile is None:
+        raise _unauthorized("User account not found.")
+
+    return user
+
+
+def require_high_value_approval_user(
+    request: Request,
+    web_user: User = Depends(get_web_session_user),
+    settings: Settings = Depends(get_settings),
+) -> User:
+    """Enforce HttpOnly web_session cookie + exact Origin + CSRF header for high-value approval."""
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    expected_origin = settings.resolved_frontend_origin()
+    if origin != expected_origin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing Origin header for high-value approval.",
+        )
+
+    if request.headers.get("x-approval-action") != "confirm":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing or invalid X-Approval-Action header.",
+        )
+
+    return web_user
 
 
 def get_clock() -> datetime:
