@@ -36,13 +36,13 @@ def parse_exclude_allergens(raw_values: list[str] | None) -> list[str]:
     return parsed
 
 
-def _build_eta_info(
+def resolve_restaurant_eta(
     *,
     restaurant: Restaurant,
     prep_minutes: int | None,
-    explicit_lat: float | None,
-    explicit_lng: float | None,
-    profile: Profile | None,
+    explicit_lat: float | None = None,
+    explicit_lng: float | None = None,
+    profile: Profile | None = None,
 ) -> RestaurantETAInfo:
     """Resolve ETA using the agreed priority order without using a mismatched city centroid.
 
@@ -122,7 +122,7 @@ def _build_restaurant_summary(
         has_veg_options = False
         has_jain_options = False
 
-    eta_info = _build_eta_info(
+    eta_info = resolve_restaurant_eta(
         restaurant=restaurant,
         prep_minutes=prep_minutes,
         explicit_lat=explicit_lat,

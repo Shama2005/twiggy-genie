@@ -7,7 +7,7 @@ from fastapi import Depends, FastAPI
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.routes import auth, eval as eval_routes, profile, restaurants
+from app.api.routes import auth, cart, eval as eval_routes, profile, restaurants
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.base import Base
@@ -36,6 +36,7 @@ app.include_router(auth.router)
 app.include_router(profile.router)
 app.include_router(eval_routes.router)
 app.include_router(restaurants.router)
+app.include_router(cart.router)
 
 
 @app.get("/health", tags=["system"])

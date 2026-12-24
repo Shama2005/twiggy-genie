@@ -79,10 +79,14 @@ class CartPreviewItemResponse(BaseModel):
 
 
 class CartPreviewResponse(BaseModel):
-    """Validated order preview contract (no delivery fee, tax, or confirmation token yet)."""
+    """Validated order preview contract (no delivery fee, tax, or confirmation token yet).
 
-    cart_id: str
-    cart_version: int
+    `cart_id` and `cart_version` are None when the user has no active cart row yet
+    (preview is strictly read-only and never creates a cart).
+    """
+
+    cart_id: str | None
+    cart_version: int | None
     restaurant_id: str | None
     items: list[CartPreviewItemResponse]
     subtotal: int

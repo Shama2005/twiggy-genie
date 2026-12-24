@@ -7,21 +7,13 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_clock, get_optional_current_user
+from app.api.deps import get_clock, get_optional_current_user, reject_user_id_query_param
 from app.db.models import User
 from app.db.session import get_db
 from app.schemas.commerce import MenuResponse, RestaurantListResponse, RestaurantSummaryResponse
 from app.services.catalog import get_restaurant_detail, get_restaurant_menu, search_restaurants
 
 router = APIRouter(prefix="/api/restaurants", tags=["restaurants"])
-
-
-def _reject_user_id_override(request: Request) -> None:
-    if "user_id" in request.query_params:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Supplying 'user_id' as a query parameter is not permitted.",
-        )
 
 
 def _validate_optional_coords(lat: float | None, lng: float | None) -> None:
@@ -61,7 +53,7 @@ def list_restaurants(
     db: Session = Depends(get_db),
 ) -> RestaurantListResponse:
     """Search and filter restaurants (publicly browsable; optional Bearer token enriches ETA)."""
-    _reject_user_id_override(request)
+    reject_user_id_query_param(request)
     _validate_optional_coords(lat, lng)
     if max_avg_price is not None and not math.isfinite(max_avg_price):
         raise HTTPException(
@@ -99,7 +91,7 @@ def get_restaurant(
     db: Session = Depends(get_db),
 ) -> RestaurantSummaryResponse:
     """Return details for a single restaurant, or 404 if not found."""
-    _reject_user_id_override(request)
+    reject_user_id_query_param(request)
     _validate_optional_coords(lat, lng)
 
     detail = get_restaurant_detail(
@@ -134,7 +126,7 @@ def list_restaurant_menu(
     db: Session = Depends(get_db),
 ) -> MenuResponse:
     """Return a restaurant's menu with explicit filters and optional profile compatibility."""
-    _reject_user_id_override(request)
+    reject_user_id_query_param(request)
 
     if compatible_only and current_user is None:
         raise HTTPException(

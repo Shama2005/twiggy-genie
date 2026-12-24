@@ -5,6 +5,7 @@ import secrets
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend/app/core/config.py -> repo root is 3 levels up
@@ -40,6 +41,9 @@ class Settings(BaseSettings):
     jwt_secret_key: str | None = None
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 1440
+
+    # Order guardrails (Phase 2B Checkpoint 4+)
+    high_value_budget_threshold_inr: int = Field(default=2000, gt=0)
 
     def resolved_dataset_dir(self) -> Path:
         """Resolve relative dataset paths against the backend directory."""

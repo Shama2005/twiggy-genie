@@ -73,6 +73,15 @@ def get_clock() -> datetime:
     return now_ist()
 
 
+def reject_user_id_query_param(request: Request) -> None:
+    """Explicitly reject undeclared `user_id` query parameters with HTTP 422."""
+    if "user_id" in request.query_params:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Supplying 'user_id' as a query parameter is not permitted.",
+        )
+
+
 def serialize_user(user: User) -> UserResponse:
     """Convert an ORM User + Profile into a safe API response without password_hash."""
     profile = user.profile
