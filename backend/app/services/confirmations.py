@@ -110,6 +110,8 @@ class LiveOrderEvaluation:
     delivery_city: str
     eta_minutes: int | None
     eta_basis: str | None
+    default_budget: float | None
+    exceeds_default_budget: bool
     requires_extra_confirmation: bool
     warnings: list[str]
     validation_errors: list[str]
@@ -142,6 +144,7 @@ def evaluate_live_order_state(
 ) -> LiveOrderEvaluation:
     """Revalidate all live ordering rules without mutating the DB or minting tokens."""
     effective_address, delivery_city, address_error = resolve_effective_delivery_address(user, profile)
+    default_budget = float(profile.default_budget) if profile.default_budget is not None else None
 
     if cart is None or not cart.items:
         return LiveOrderEvaluation(
@@ -155,6 +158,8 @@ def evaluate_live_order_state(
             delivery_city=delivery_city,
             eta_minutes=None,
             eta_basis=None,
+            default_budget=default_budget,
+            exceeds_default_budget=False,
             requires_extra_confirmation=False,
             warnings=[],
             validation_errors=["Cart is empty."],
@@ -227,13 +232,14 @@ def evaluate_live_order_state(
     )
 
     requires_extra_confirmation = total > high_value_threshold_inr
+    exceeds_default_budget = default_budget is not None and total > default_budget
     if requires_extra_confirmation:
         warnings.append(
             f"Order total (₹{total}) exceeds ₹{high_value_threshold_inr}; explicit browser approval is required."
         )
-    if total > profile.default_budget:
+    if exceeds_default_budget and default_budget is not None:
         warnings.append(
-            f"Order total (₹{total}) exceeds your default budget (₹{profile.default_budget:g})."
+            f"Order total (₹{total}) exceeds your default budget (₹{default_budget:g})."
         )
 
     fingerprint: str | None = None
@@ -260,6 +266,8 @@ def evaluate_live_order_state(
         delivery_city=delivery_city,
         eta_minutes=eta_info.eta_minutes,
         eta_basis=eta_info.eta_basis,
+        default_budget=default_budget,
+        exceeds_default_budget=exceeds_default_budget,
         requires_extra_confirmation=requires_extra_confirmation,
         warnings=warnings,
         validation_errors=validation_errors,

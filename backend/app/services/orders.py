@@ -120,6 +120,8 @@ def create_order_preview(
                     delivery_city=evaluation.delivery_city,
                     eta_minutes=evaluation.eta_minutes,
                     eta_basis=evaluation.eta_basis,  # type: ignore[arg-type]
+                    default_budget=evaluation.default_budget,
+                    exceeds_default_budget=evaluation.exceeds_default_budget,
                     requires_extra_confirmation=evaluation.requires_extra_confirmation,
                     confirmation_id=None,
                     confirmation_ref=None,
@@ -185,6 +187,8 @@ def create_order_preview(
                 delivery_city=evaluation.delivery_city,
                 eta_minutes=evaluation.eta_minutes,
                 eta_basis=evaluation.eta_basis,  # type: ignore[arg-type]
+                default_budget=evaluation.default_budget,
+                exceeds_default_budget=evaluation.exceeds_default_budget,
                 requires_extra_confirmation=evaluation.requires_extra_confirmation,
                 confirmation_id=raw_token,
                 confirmation_ref=confirmation_ref,

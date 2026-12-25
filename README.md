@@ -18,7 +18,7 @@ Twiggy Genie is a food-ordering system built around three connected components:
 | **Phase 2A** | Authentication (signup/login, Argon2id, JWT), profiles, `POST /api/eval/token` | Done |
 | **Phase 2B** | Commerce API (restaurant search + ETA, menus, carts, read-only preview) | Done |
 | **Phase 3** | Orders, confirmation flow, lifecycle simulator & Streamable HTTP MCP server (`/mcp`, 8 tools) | Done |
-| **Phase 4** | Backend-enforced safety & guardrails (diet, allergens, budget, prompt injection) | Pending |
+| **Phase 4** | Backend-enforced safety & guardrails (diet, allergens, budget, prompt injection) | Done |
 | **Phase 5** | Genie AI agent & Next.js web interface | Pending |
 | **Phase 6** | Automated evaluation (25+ intents), deployment & final submission | Pending |
 

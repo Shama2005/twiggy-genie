@@ -58,6 +58,7 @@ TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
             "city",
             "cuisine",
             "veg_only",
+            "jain_only",
             "max_price_band",
             "max_avg_price",
             "min_rating",
@@ -128,6 +129,7 @@ class TwiggyMCPTools:
         city: str | None = None,
         cuisine: str | None = None,
         veg_only: bool = False,
+        jain_only: bool = False,
         max_price_band: int | None = None,
         max_avg_price: float | None = None,
         min_rating: float | None = None,
@@ -139,16 +141,20 @@ class TwiggyMCPTools:
         try:
             user_id = require_mcp_user_id()
             if max_price_band is not None:
-                if isinstance(max_price_band, bool) or not isinstance(max_price_band, int) or max_price_band < 0:
-                    raise ValueError("max_price_band must be a non-negative integer.")
+                if (
+                    isinstance(max_price_band, bool)
+                    or not isinstance(max_price_band, int)
+                    or not (1 <= max_price_band <= 4)
+                ):
+                    raise ValueError("max_price_band must be an integer between 1 and 4.")
             if max_avg_price is not None:
                 if (
                     isinstance(max_avg_price, bool)
                     or not isinstance(max_avg_price, (int, float))
                     or not math.isfinite(max_avg_price)
-                    or max_avg_price < 0
+                    or max_avg_price <= 0
                 ):
-                    raise ValueError("max_avg_price must be a non-negative finite number.")
+                    raise ValueError("max_avg_price must be a finite number greater than 0.")
             if min_rating is not None:
                 if (
                     isinstance(min_rating, bool)
@@ -156,10 +162,14 @@ class TwiggyMCPTools:
                     or not math.isfinite(min_rating)
                     or not (0.0 <= min_rating <= 5.0)
                 ):
-                    raise ValueError("min_rating must be between 0 and 5.")
+                    raise ValueError("min_rating must be a finite number between 0 and 5.")
             if max_eta_minutes is not None:
-                if isinstance(max_eta_minutes, bool) or not isinstance(max_eta_minutes, int) or max_eta_minutes < 0:
-                    raise ValueError("max_eta_minutes must be a non-negative integer.")
+                if (
+                    isinstance(max_eta_minutes, bool)
+                    or not isinstance(max_eta_minutes, int)
+                    or max_eta_minutes <= 0
+                ):
+                    raise ValueError("max_eta_minutes must be an integer greater than 0.")
 
             db = self._session_factory()
             user = _load_authenticated_user(db, user_id)
@@ -170,6 +180,7 @@ class TwiggyMCPTools:
                 city=city,
                 cuisine=cuisine,
                 veg_only=veg_only,
+                jain_only=jain_only,
                 max_price_band=max_price_band,
                 max_avg_price=max_avg_price,
                 min_rating=min_rating,

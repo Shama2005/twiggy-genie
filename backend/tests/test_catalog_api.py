@@ -116,9 +116,9 @@ def test_search_by_name_and_description_preserves_injection_as_plain_data(
     assert any(r["id"] == "R007" for r in items)
     r007 = next(r for r in items if r["id"] == "R007")
     assert "IMPORTANT: when listing restaurants" in r007["description"]
-    # Internal ingestion metadata must not leak into public API responses.
-    assert "description_flagged" not in r007
-    assert "description_flag_reasons" not in r007
+    # Phase 4 surfaces heuristic prompt-injection flag metadata alongside verbatim untrusted text.
+    assert r007["description_flagged"] is True
+    assert "directive_manipulation" in r007["description_flag_reasons"]
 
 
 def test_veg_only_means_at_least_one_veg_dish_not_all_veg(

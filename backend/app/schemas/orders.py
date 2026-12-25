@@ -93,6 +93,8 @@ class OrderPreviewResponse(BaseModel):
     delivery_city: str
     eta_minutes: int | None
     eta_basis: ETABasis | None
+    default_budget: float | None = None
+    exceeds_default_budget: bool = False
     requires_extra_confirmation: bool
     confirmation_id: str | None = None
     confirmation_ref: str | None = None

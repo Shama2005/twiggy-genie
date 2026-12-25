@@ -503,6 +503,8 @@ def preview_active_cart(
     )
     cart = db.scalars(stmt).first()
 
+    default_budget = float(profile.default_budget) if profile.default_budget is not None else None
+
     if cart is None or not cart.items:
         return CartPreviewResponse(
             cart_id=cart.id if cart is not None else None,
@@ -513,6 +515,8 @@ def preview_active_cart(
             total=0,
             eta_minutes=None,
             eta_basis=None,
+            default_budget=default_budget,
+            exceeds_default_budget=False,
             requires_extra_confirmation=False,
             warnings=[],
             validation_errors=["Cart is empty."],
@@ -583,13 +587,14 @@ def preview_active_cart(
     )
 
     requires_extra_confirmation = total > high_value_threshold_inr
+    exceeds_default_budget = default_budget is not None and total > default_budget
     if requires_extra_confirmation:
         warnings.append(
             f"Order total (₹{total}) exceeds ₹{high_value_threshold_inr}; additional confirmation is required."
         )
-    if total > profile.default_budget:
+    if exceeds_default_budget and default_budget is not None:
         warnings.append(
-            f"Order total (₹{total}) exceeds your default budget (₹{profile.default_budget:g})."
+            f"Order total (₹{total}) exceeds your default budget (₹{default_budget:g})."
         )
 
     return CartPreviewResponse(
@@ -601,6 +606,8 @@ def preview_active_cart(
         total=total,
         eta_minutes=eta_info.eta_minutes,
         eta_basis=eta_info.eta_basis,
+        default_budget=default_budget,
+        exceeds_default_budget=exceeds_default_budget,
         requires_extra_confirmation=requires_extra_confirmation,
         warnings=warnings,
         validation_errors=validation_errors,

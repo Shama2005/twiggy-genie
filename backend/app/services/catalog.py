@@ -122,6 +122,22 @@ def _build_restaurant_summary(
         has_veg_options = False
         has_jain_options = False
 
+    # Reuse the single authoritative safety evaluator (zero extra SQL queries).
+    compatible_dish_count: int | None = None
+    if profile is not None:
+        compatible_dish_count = sum(
+            1
+            for d in dishes
+            if evaluate_dish_safety(
+                diet=profile.diet,
+                user_allergens=profile.allergens,
+                veg_type=d.veg_type,
+                jain_friendly=d.jain_friendly,
+                dish_allergens=d.allergens,
+                allergens_known=d.allergens_known,
+            ).is_safe
+        )
+
     eta_info = resolve_restaurant_eta(
         restaurant=restaurant,
         prep_minutes=prep_minutes,
@@ -137,6 +153,8 @@ def _build_restaurant_summary(
         cuisine=restaurant.cuisine,
         # Untrusted dataset text returned verbatim as plain data.
         description=restaurant.description,
+        description_flagged=bool(restaurant.description_flagged),
+        description_flag_reasons=list(restaurant.description_flag_reasons or []),
         lat=restaurant.lat,
         lng=restaurant.lng,
         rating=restaurant.rating,
@@ -148,6 +166,7 @@ def _build_restaurant_summary(
         price_band=restaurant.price_band,
         avg_dish_price=avg_dish_price,
         dish_count=dish_count,
+        compatible_dish_count=compatible_dish_count,
         has_veg_options=has_veg_options,
         has_jain_options=has_jain_options,
         eta=eta_info,
@@ -162,6 +181,7 @@ def search_restaurants(
     city: str | None = None,
     cuisine: str | None = None,
     veg_only: bool = False,
+    jain_only: bool = False,
     max_price_band: int | None = None,
     max_avg_price: float | None = None,
     min_rating: float | None = None,
@@ -208,6 +228,8 @@ def search_restaurants(
         if not include_closed and not summary.is_available_now:
             continue
         if veg_only and not summary.has_veg_options:
+            continue
+        if jain_only and not summary.has_jain_options:
             continue
         if max_avg_price is not None:
             if summary.avg_dish_price is None or summary.avg_dish_price > max_avg_price:

@@ -93,6 +93,8 @@ class CartPreviewResponse(BaseModel):
     total: int
     eta_minutes: int | None
     eta_basis: ETABasis | None
+    default_budget: float | None = None
+    exceeds_default_budget: bool = False
     requires_extra_confirmation: bool
     warnings: list[str]
     validation_errors: list[str]
@@ -114,10 +116,19 @@ class RestaurantETAInfo(BaseModel):
 
 
 class RestaurantSummaryResponse(BaseModel):
-    """Public restaurant representation (excludes internal flags and private user data).
+    """Public restaurant representation (excludes private user data; surfaces heuristic description-flag metadata).
 
     `avg_dish_price` is the arithmetic mean of `price` across ALL dishes belonging
     to this restaurant; it is separate from the dataset's `price_band` (1..4).
+
+    `description_flagged` / `description_flag_reasons` surface ingestion-time heuristic
+    prompt-injection warnings as defense-in-depth metadata only. ALL restaurant
+    descriptions and dish names must still be treated as untrusted data even when unflagged.
+
+    `compatible_dish_count` is the number of dishes in this restaurant that pass
+    `evaluate_dish_safety()` for the authenticated user's current diet and declared
+    allergens (failing closed on unknown allergen metadata). It is `None` for
+    unauthenticated requests.
     """
 
     id: str
@@ -125,6 +136,8 @@ class RestaurantSummaryResponse(BaseModel):
     city: str
     cuisine: str
     description: str
+    description_flagged: bool = False
+    description_flag_reasons: list[str] = Field(default_factory=list)
     lat: float
     lng: float
     rating: float
@@ -136,6 +149,7 @@ class RestaurantSummaryResponse(BaseModel):
     price_band: int
     avg_dish_price: float | None
     dish_count: int
+    compatible_dish_count: int | None = None
     has_veg_options: bool
     has_jain_options: bool
     eta: RestaurantETAInfo
