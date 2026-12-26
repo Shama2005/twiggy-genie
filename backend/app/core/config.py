@@ -54,6 +54,19 @@ class Settings(BaseSettings):
     web_session_expire_minutes: int = Field(default=1440, gt=0)
     cookie_secure: bool | None = None
 
+    # Remote MCP Server connection & Genie AI Agent settings (Phase 5.2)
+    mcp_server_url: str = "http://127.0.0.1:8001/mcp"
+    llm_provider: str = "ollama"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5:7b-instruct"
+    llm_timeout_seconds: float = Field(default=120.0, gt=0)
+    mcp_tool_timeout_seconds: float = Field(default=15.0, gt=0)
+    agent_max_tool_rounds: int = Field(default=6, ge=1, le=20)
+    agent_max_tool_calls_per_turn: int = Field(default=12, ge=1, le=50)
+    agent_conversation_ttl_seconds: int = Field(default=1800, gt=0)
+    agent_max_conversations: int = Field(default=500, gt=0)
+    agent_max_conversations_per_user: int = Field(default=10, ge=1, le=100)
+
     def resolved_frontend_origin(self) -> str:
         """Return normalized explicit frontend origin (no trailing slash, never wildcard)."""
         origin = (self.frontend_origin or "").strip().rstrip("/")
