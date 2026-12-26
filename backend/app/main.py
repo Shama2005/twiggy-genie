@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -41,6 +42,16 @@ app = FastAPI(
     version="0.2.0",
     description="Twiggy Commerce API, MCP Server, and Genie Agent backend.",
     lifespan=lifespan,
+)
+
+# Strict single-origin CORS so the configured browser frontend can send
+# credentials (HttpOnly web_session cookie) and required headers without wildcards.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[settings.resolved_frontend_origin()],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Approval-Action"],
 )
 
 app.include_router(auth.router)

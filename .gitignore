@@ -26,10 +26,12 @@ build/
 *.sqlite
 *.sqlite3
 
-# Node / Next.js (future phases)
+# Node / Next.js
 node_modules/
 .next/
 out/
+*.tsbuildinfo
+next-env.d.ts
 
 # IDE / OS
 .vscode/
