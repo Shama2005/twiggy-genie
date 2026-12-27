@@ -24,16 +24,26 @@ import {
 
 import { useAuth } from "@/context/AuthContext";
 import { ApiError, apiRequest } from "@/lib/api";
+import { executeCartMutationOnce } from "@/lib/cartMutation";
 import type {
   CartPreviewResponse,
   CartResponse,
   RestaurantSummaryResponse,
 } from "@/lib/types";
 
+interface RefreshPreviewResult {
+  ok: boolean;
+  skipped: boolean;
+  preview: CartPreviewResponse | null;
+  errorMessage: string | null;
+}
+
 interface CartMutationResult {
   ok: boolean;
   uncertain: boolean;
   message: string | null;
+  refreshFailed?: boolean;
+  refreshWarning?: string | null;
 }
 
 interface CartContextValue {
@@ -47,7 +57,10 @@ interface CartContextValue {
   mutationError: string | null;
   mutationWarning: string | null;
   isStale: boolean;
+  /** Monotonic counter incremented whenever a cart mutation completes, fails, or is uncertain. */
+  cartMutationSeq: number;
   refreshCartPreview: () => Promise<CartPreviewResponse | null>;
+  refreshCartPreviewWithStatus: () => Promise<RefreshPreviewResult>;
   addItem: (dishId: string, quantity?: number) => Promise<CartMutationResult>;
   updateItemQuantity: (dishId: string, quantity: number) => Promise<CartMutationResult>;
   removeItem: (dishId: string) => Promise<CartMutationResult>;
@@ -77,13 +90,14 @@ export function CartProvider({ children }: { children: ReactNode }) {
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [mutationWarning, setMutationWarning] = useState<string | null>(null);
   const [isStale, setIsStale] = useState(false);
+  const [cartMutationSeq, setCartMutationSeq] = useState(0);
 
   const tokenRef = useRef<string | null>(token);
   tokenRef.current = token;
 
   const hasLoadedOnceRef = useRef(false);
   const activeRequestSeqRef = useRef(0);
-  const inFlightPromiseRef = useRef<Promise<CartPreviewResponse | null> | null>(null);
+  const inFlightPromiseRef = useRef<Promise<RefreshPreviewResult> | null>(null);
   const followUpNeededRef = useRef(false);
   const restaurantCacheRef = useRef<Map<string, RestaurantSummaryResponse>>(new Map());
   const mutatingKeysRef = useRef<Set<string>>(new Set());
@@ -120,7 +134,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
   );
 
   const executePreviewFetch = useCallback(
-    async (activeToken: string): Promise<CartPreviewResponse | null> => {
+    async (activeToken: string): Promise<RefreshPreviewResult> => {
       const seq = ++activeRequestSeqRef.current;
       if (!hasLoadedOnceRef.current) {
         setIsLoading(true);
@@ -134,22 +148,26 @@ export function CartProvider({ children }: { children: ReactNode }) {
           token: activeToken,
         });
         if (tokenRef.current !== activeToken || seq !== activeRequestSeqRef.current) {
-          return null;
+          return { ok: true, skipped: true, preview: null, errorMessage: null };
         }
         hasLoadedOnceRef.current = true;
         setCartPreview(preview);
         setError(null);
         setIsStale(false);
         void loadRestaurantSummary(preview.restaurant_id, activeToken);
-        return preview;
+        return { ok: true, skipped: false, preview, errorMessage: null };
       } catch (err: unknown) {
         if (tokenRef.current !== activeToken || seq !== activeRequestSeqRef.current) {
-          return null;
+          return { ok: true, skipped: true, preview: null, errorMessage: null };
         }
         if (err instanceof ApiError && err.status === 401) {
-          setError("Your session has expired. Please sign in again.");
+          const message = "Your session has expired. Please sign in again.";
+          setError(message);
+          if (hasLoadedOnceRef.current) {
+            setIsStale(true);
+          }
           void refreshProfile().catch(() => undefined);
-          return null;
+          return { ok: false, skipped: false, preview: null, errorMessage: message };
         }
         const message =
           err instanceof ApiError
@@ -159,7 +177,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
         if (hasLoadedOnceRef.current) {
           setIsStale(true);
         }
-        return null;
+        return { ok: false, skipped: false, preview: null, errorMessage: message };
       } finally {
         if (tokenRef.current === activeToken && seq === activeRequestSeqRef.current) {
           setIsLoading(false);
@@ -170,14 +188,14 @@ export function CartProvider({ children }: { children: ReactNode }) {
     [loadRestaurantSummary, refreshProfile],
   );
 
-  const refreshCartPreview = useCallback(async (): Promise<CartPreviewResponse | null> => {
+  const refreshCartPreviewWithStatus = useCallback(async (): Promise<RefreshPreviewResult> => {
     const activeToken = tokenRef.current;
     if (!activeToken) {
       setCartPreview(null);
       setRestaurantSummary(null);
       setError(null);
       setIsStale(false);
-      return null;
+      return { ok: true, skipped: true, preview: null, errorMessage: null };
     }
 
     if (inFlightPromiseRef.current) {
@@ -186,8 +204,13 @@ export function CartProvider({ children }: { children: ReactNode }) {
       return inFlightPromiseRef.current;
     }
 
-    const runLoop = async (): Promise<CartPreviewResponse | null> => {
-      let latest: CartPreviewResponse | null = null;
+    const runLoop = async (): Promise<RefreshPreviewResult> => {
+      let latest: RefreshPreviewResult = {
+        ok: true,
+        skipped: true,
+        preview: null,
+        errorMessage: null,
+      };
       do {
         followUpNeededRef.current = false;
         const currentToken = tokenRef.current;
@@ -205,6 +228,11 @@ export function CartProvider({ children }: { children: ReactNode }) {
     inFlightPromiseRef.current = promise;
     return promise;
   }, [executePreviewFetch]);
+
+  const refreshCartPreview = useCallback(async (): Promise<CartPreviewResponse | null> => {
+    const result = await refreshCartPreviewWithStatus();
+    return result.preview;
+  }, [refreshCartPreviewWithStatus]);
 
   useEffect(() => {
     if (isInitializing) {
@@ -226,6 +254,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
       setIsMutating(false);
       setMutatingDishIds(new Set());
       setIsStale(false);
+      setCartMutationSeq(0);
       return;
     }
     void refreshCartPreview();
@@ -238,75 +267,81 @@ export function CartProvider({ children }: { children: ReactNode }) {
       opts?: { allowNotFoundAsSuccess?: boolean },
     ): Promise<CartMutationResult> => {
       const activeToken = tokenRef.current;
-      if (!activeToken) {
-        return {
-          ok: false,
-          uncertain: false,
-          message: "You must be signed in to update your cart.",
-        };
+      if (activeToken && !mutatingKeysRef.current.has(lockKey)) {
+        setMutatingDishIds((prev) => {
+          const next = new Set(prev);
+          next.add(lockKey);
+          return next;
+        });
+        setIsMutating(true);
+        setMutationError(null);
+        setMutationWarning(null);
       }
-      if (mutatingKeysRef.current.has(lockKey)) {
-        return {
-          ok: false,
-          uncertain: false,
-          message: "A cart update for this item is already in progress.",
-        };
-      }
-
-      mutatingKeysRef.current.add(lockKey);
-      setMutatingDishIds(new Set(mutatingKeysRef.current));
-      setIsMutating(true);
-      setMutationError(null);
-      setMutationWarning(null);
 
       try {
-        await action(activeToken);
-        await refreshCartPreview();
-        return { ok: true, uncertain: false, message: null };
-      } catch (err: unknown) {
-        if (
-          opts?.allowNotFoundAsSuccess &&
-          err instanceof ApiError &&
-          err.status === 404
-        ) {
-          await refreshCartPreview();
-          return { ok: true, uncertain: false, message: null };
-        }
+        const result = await executeCartMutationOnce({
+          lockKeys: mutatingKeysRef.current,
+          lockKey,
+          hasToken: Boolean(activeToken),
+          action: () => action(activeToken!),
+          refreshCart: async () => {
+            const refreshRes = await refreshCartPreviewWithStatus();
+            return {
+              ok: refreshRes.skipped ? true : refreshRes.ok,
+              errorMessage: refreshRes.errorMessage,
+            };
+          },
+          extractError: (err) => ({
+            status: err instanceof ApiError ? err.status : null,
+            message:
+              err instanceof ApiError
+                ? err.message
+                : "Could not confirm whether the cart update completed.",
+            uncertain: isUncertainError(err),
+          }),
+          allowNotFoundAsSuccess: opts?.allowNotFoundAsSuccess,
+        });
 
-        if (err instanceof ApiError && err.status === 401) {
-          setMutationError("Your session has expired. Please sign in again.");
-          void refreshProfile().catch(() => undefined);
+        if (result.outcome === "blocked") {
           return {
             ok: false,
             uncertain: false,
-            message: "Your session has expired. Please sign in again.",
+            message: result.message,
           };
         }
 
-        const uncertain = isUncertainError(err);
-        const msg =
-          err instanceof ApiError
-            ? err.message
-            : "Could not confirm whether the cart update completed.";
-
-        if (uncertain) {
-          setMutationWarning(
-            "This cart change may already have completed on the server. The cart has been refreshed below before you retry.",
-          );
+        if (result.outcome === "auth_expired") {
+          setMutationError(result.mutationError);
+          void refreshProfile().catch(() => undefined);
         } else {
-          setMutationError(msg);
+          if (result.mutationError) {
+            setMutationError(result.mutationError);
+          }
+          if (result.mutationWarning) {
+            setMutationWarning(result.mutationWarning);
+          }
+          if (result.shouldMarkStale) {
+            setIsStale(true);
+          }
         }
 
-        // Always refresh read-only preview after failed or uncertain mutations.
-        await refreshCartPreview();
-        return { ok: false, uncertain, message: msg };
+        if (result.shouldIncrementSeq) {
+          setCartMutationSeq((prev) => prev + 1);
+        }
+
+        return {
+          ok: result.ok,
+          uncertain: result.uncertain,
+          message: result.message,
+          refreshFailed: result.refreshFailed,
+          refreshWarning: result.refreshWarning,
+        };
       } finally {
-        mutatingKeysRef.current.delete(lockKey);
         setMutatingDishIds(new Set(mutatingKeysRef.current));
         setIsMutating(mutatingKeysRef.current.size > 0);
       }
     },
-    [refreshCartPreview, refreshProfile],
+    [refreshCartPreviewWithStatus, refreshProfile],
   );
 
   const addItem = useCallback(
@@ -382,7 +417,9 @@ export function CartProvider({ children }: { children: ReactNode }) {
       mutationError,
       mutationWarning,
       isStale,
+      cartMutationSeq,
       refreshCartPreview,
+      refreshCartPreviewWithStatus,
       addItem,
       updateItemQuantity,
       removeItem,
@@ -400,7 +437,9 @@ export function CartProvider({ children }: { children: ReactNode }) {
       mutationError,
       mutationWarning,
       isStale,
+      cartMutationSeq,
       refreshCartPreview,
+      refreshCartPreviewWithStatus,
       addItem,
       updateItemQuantity,
       removeItem,

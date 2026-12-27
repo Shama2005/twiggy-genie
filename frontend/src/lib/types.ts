@@ -489,6 +489,7 @@ export interface ActiveOrderPreview {
   requires_extra_confirmation: boolean;
   confirmation_ref: string | null;
   expires_at: string | null;
+  approval_url?: string;
   warnings: string[];
   validation_errors: string[];
 }

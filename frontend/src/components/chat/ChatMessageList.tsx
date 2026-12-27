@@ -1,13 +1,15 @@
 "use client";
 
-import { AlertTriangle, Loader2, ReceiptText, ShieldAlert, Sparkles, User } from "lucide-react";
+import { Loader2, Sparkles, User, AlertTriangle } from "lucide-react";
 
-import { formatDateTime, formatEta, formatEtaBasis, formatINR } from "@/lib/format";
-import type { ActiveOrderPreview, ChatMessage } from "@/lib/types";
+import { OrderPreviewCard } from "@/components/chat/OrderPreviewCard";
+import type { ChatMessage } from "@/lib/types";
 
 interface ChatMessageListProps {
   messages: ChatMessage[];
   isStreaming: boolean;
+  latestPreviewMessageId?: string | null;
+  supersededPreviewIds?: ReadonlySet<string>;
   onSuggestionClick?: (prompt: string) => void;
 }
 
@@ -17,83 +19,11 @@ const SUGGESTED_PROMPTS = [
   "Find Jain-friendly dinner options near me",
 ];
 
-function OrderPreviewCard({ preview }: { preview: ActiveOrderPreview }) {
-  return (
-    <div className="mt-3 rounded-xl border border-orange-200 bg-orange-50/70 p-3.5 text-stone-900">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-orange-800">
-          <ReceiptText className="h-3.5 w-3.5" aria-hidden="true" />
-          Order Preview (Display Only)
-        </p>
-        <span className="text-sm font-bold text-stone-900">{formatINR(preview.total)}</span>
-      </div>
-
-      {preview.items.length > 0 ? (
-        <ul className="mt-2.5 space-y-1 border-t border-orange-200/70 pt-2 text-xs text-stone-700">
-          {preview.items.map((item) => (
-            <li key={item.dish_id} className="flex justify-between gap-2">
-              <span className="truncate">
-                {item.quantity}× {item.name}
-              </span>
-              <span className="shrink-0 font-medium">{formatINR(item.line_total)}</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-
-      <div className="mt-2.5 grid gap-1 border-t border-orange-200/70 pt-2 text-[11px] text-stone-600 sm:grid-cols-2">
-        <p>
-          <span className="font-medium text-stone-700">Delivery:</span>{" "}
-          {preview.delivery_address || preview.delivery_city || "Not set"}
-        </p>
-        <p>
-          <span className="font-medium text-stone-700">ETA:</span>{" "}
-          {formatEta(preview.eta_minutes, preview.eta_basis)} ({formatEtaBasis(preview.eta_basis)})
-        </p>
-        {preview.expires_at ? (
-          <p className="sm:col-span-2">
-            <span className="font-medium text-stone-700">Preview expires:</span>{" "}
-            {formatDateTime(preview.expires_at)}
-          </p>
-        ) : null}
-      </div>
-
-      {preview.requires_extra_confirmation ? (
-        <p className="mt-2.5 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-950">
-          <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-          <span>
-            Orders above ₹2,000 require separate interactive browser approval before placement
-            (coming in Phase 5.3C).
-          </span>
-        </p>
-      ) : (
-        <p className="mt-2.5 text-[11px] text-orange-900/80">
-          Interactive order confirmation and placement UI will be enabled in Phase 5.3C.
-        </p>
-      )}
-
-      {preview.warnings.length > 0 ? (
-        <ul className="mt-2 space-y-1 text-[11px] text-amber-900">
-          {preview.warnings.map((warning, idx) => (
-            <li key={`${idx}-${warning.slice(0, 12)}`}>Warning: {warning}</li>
-          ))}
-        </ul>
-      ) : null}
-
-      {preview.validation_errors.length > 0 ? (
-        <ul className="mt-2 space-y-1 text-[11px] font-medium text-red-800">
-          {preview.validation_errors.map((errMsg, idx) => (
-            <li key={`${idx}-${errMsg.slice(0, 12)}`}>Blocked: {errMsg}</li>
-          ))}
-        </ul>
-      ) : null}
-    </div>
-  );
-}
-
 export function ChatMessageList({
   messages,
   isStreaming,
+  latestPreviewMessageId = null,
+  supersededPreviewIds,
   onSuggestionClick,
 }: ChatMessageListProps) {
   if (messages.length === 0) {
@@ -192,7 +122,16 @@ export function ChatMessageList({
                 </p>
               ) : null}
 
-              {msg.order_preview ? <OrderPreviewCard preview={msg.order_preview} /> : null}
+              {msg.order_preview ? (
+                <OrderPreviewCard
+                  mode="chat"
+                  preview={msg.order_preview}
+                  isSuperseded={
+                    Boolean(supersededPreviewIds?.has(msg.id)) ||
+                    (latestPreviewMessageId !== null && msg.id !== latestPreviewMessageId)
+                  }
+                />
+              ) : null}
             </div>
           </div>
         );

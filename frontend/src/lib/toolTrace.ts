@@ -16,6 +16,47 @@ import type {
   ToolTraceStatus,
 } from "./types";
 
+const APPROVAL_PATH_RE = /^\/approve-order\/[A-Za-z0-9_-]+$/;
+const CHALLENGE_HASH_RE = /^#challenge=[A-Za-z0-9_-]{8,}$/;
+
+function validateSameOriginApprovalUrl(
+  url: unknown,
+  expectedOrigin: string | null | undefined,
+): string | null {
+  if (typeof url !== "string" || !expectedOrigin) {
+    return null;
+  }
+  const trimmedUrl = url.trim();
+  const trimmedOrigin = expectedOrigin.trim().replace(/\/+$/, "");
+  if (!trimmedUrl || !trimmedOrigin) {
+    return null;
+  }
+  let expected: URL;
+  let parsed: URL;
+  try {
+    expected = new URL(trimmedOrigin);
+    parsed = new URL(trimmedUrl);
+  } catch {
+    return null;
+  }
+  if (expected.protocol !== "http:" && expected.protocol !== "https:") {
+    return null;
+  }
+  if (parsed.origin !== expected.origin) {
+    return null;
+  }
+  if (parsed.search.length > 0 || trimmedUrl.includes("?")) {
+    return null;
+  }
+  if (!APPROVAL_PATH_RE.test(parsed.pathname)) {
+    return null;
+  }
+  if (!CHALLENGE_HASH_RE.test(parsed.hash)) {
+    return null;
+  }
+  return `${parsed.origin}${parsed.pathname}${parsed.hash}`;
+}
+
 const MUTATING_TOOLS: ReadonlySet<string> = new Set([
   "add_to_cart",
   "preview_order",
@@ -87,10 +128,18 @@ export function redactForDisplay(value: unknown): unknown {
 
 /**
  * Convert a redacted order_preview SSE payload into a memory-only ActiveOrderPreview.
- * Intentionally drops `confirmation_id` and `approval_url` (with `#challenge=`).
+ * Always drops `confirmation_id`. Preserves `approval_url` strictly in memory only when
+ * `expectedOrigin` is supplied and the URL passes exact same-origin validation.
  */
-export function toActiveOrderPreview(data: OrderPreviewEventData): ActiveOrderPreview {
-  return {
+export function toActiveOrderPreview(
+  data: OrderPreviewEventData,
+  expectedOrigin?: string | null,
+): ActiveOrderPreview {
+  const safeApprovalUrl = expectedOrigin
+    ? validateSameOriginApprovalUrl(data.approval_url, expectedOrigin)
+    : null;
+
+  const preview: ActiveOrderPreview = {
     cart_id: data.cart_id,
     cart_version: data.cart_version,
     restaurant_id: data.restaurant_id,
@@ -115,6 +164,12 @@ export function toActiveOrderPreview(data: OrderPreviewEventData): ActiveOrderPr
     warnings: (data.warnings ?? []).map(redactSensitiveString),
     validation_errors: (data.validation_errors ?? []).map(redactSensitiveString),
   };
+
+  if (safeApprovalUrl) {
+    preview.approval_url = safeApprovalUrl;
+  }
+
+  return preview;
 }
 
 /**

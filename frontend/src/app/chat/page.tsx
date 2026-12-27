@@ -42,10 +42,11 @@ function ChatWorkspace() {
     untrackConversationId,
     refreshProfile,
   } = useAuth();
-  const { refreshCartPreview } = useCart();
+  const { refreshCartPreview, cartMutationSeq } = useCart();
 
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [supersededPreviewIds, setSupersededPreviewIds] = useState<Set<string>>(() => new Set());
   const [toolTrace, setToolTrace] = useState<ToolTraceEntry[]>([]);
   const [streamWarnings, setStreamWarnings] = useState<string[]>([]);
   const [input, setInput] = useState("");
@@ -57,7 +58,25 @@ function ChatWorkspace() {
   const activeTurnIndexRef = useRef(0);
   const turnTouchedMutationRef = useRef(false);
   const toolTraceRef = useRef<ToolTraceEntry[]>([]);
+  const lastCartMutationSeqRef = useRef(cartMutationSeq);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Mark any existing chat previews outdated whenever the user mutates the cart via REST.
+  useEffect(() => {
+    if (cartMutationSeq === lastCartMutationSeqRef.current) {
+      return;
+    }
+    lastCartMutationSeqRef.current = cartMutationSeq;
+    setSupersededPreviewIds((prev) => {
+      const next = new Set(prev);
+      for (const msg of messages) {
+        if (msg.order_preview) {
+          next.add(msg.id);
+        }
+      }
+      return next;
+    });
+  }, [cartMutationSeq, messages]);
 
   const updateToolTrace = useCallback(
     (updater: (prev: ToolTraceEntry[]) => ToolTraceEntry[]) => {
@@ -93,6 +112,7 @@ function ChatWorkspace() {
     }
     setConversationId(null);
     setMessages([]);
+    setSupersededPreviewIds(new Set());
     toolTraceRef.current = [];
     setToolTrace([]);
     setStreamWarnings([]);
@@ -205,7 +225,8 @@ function ChatWorkspace() {
           }
           case "order_preview": {
             turnTouchedMutationRef.current = true;
-            const safePreview = toActiveOrderPreview(sseEvent.data);
+            const origin = typeof window !== "undefined" ? window.location.origin : null;
+            const safePreview = toActiveOrderPreview(sseEvent.data, origin);
             patchAssistant((msg) => ({
               ...msg,
               order_preview: safePreview,
@@ -379,6 +400,15 @@ function ChatWorkspace() {
     ],
   );
 
+  const latestPreviewMessageId = (() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.order_preview) {
+        return messages[i]!.id;
+      }
+    }
+    return null;
+  })();
+
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -427,6 +457,8 @@ function ChatWorkspace() {
             <ChatMessageList
               messages={messages}
               isStreaming={streamStatus !== "idle"}
+              latestPreviewMessageId={latestPreviewMessageId}
+              supersededPreviewIds={supersededPreviewIds}
               onSuggestionClick={(prompt) => {
                 if (streamStatus === "idle") {
                   void sendMessage(prompt);
