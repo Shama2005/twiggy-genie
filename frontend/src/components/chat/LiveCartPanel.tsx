@@ -9,6 +9,7 @@
  * - Completely separate from Genie chat previews (never reuses server-held confirmations).
  */
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -395,16 +396,24 @@ export function LiveCartPanel() {
                 </button>
               </div>
             ) : null}
-            <button
-              type="button"
-              onClick={() => {
-                setPlacedOrder(null);
-                setPlacedOrderRefreshWarning(null);
-              }}
-              className="mt-2.5 text-[11px] font-semibold text-emerald-900 underline hover:no-underline"
-            >
-              Dismiss
-            </button>
+            <div className="mt-2.5 flex flex-wrap items-center gap-3">
+              <Link
+                href={`/orders/${encodeURIComponent(placedOrder.id)}`}
+                className="inline-flex items-center rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-800"
+              >
+                Track Order
+              </Link>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlacedOrder(null);
+                  setPlacedOrderRefreshWarning(null);
+                }}
+                className="text-[11px] font-semibold text-emerald-900 underline hover:no-underline"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         ) : null}
 

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import {
   ArrowRight,
+  ClipboardList,
   Lock,
   MessageSquare,
   ShieldCheck,
@@ -49,6 +50,13 @@ export default function HomePage() {
               >
                 <MessageSquare className="h-4 w-4" aria-hidden="true" />
                 Open Genie Chat
+              </Link>
+              <Link
+                href="/orders"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-sm font-semibold text-stone-800 transition-colors hover:bg-stone-50"
+              >
+                <ClipboardList className="h-4 w-4" aria-hidden="true" />
+                My Orders
               </Link>
               <Link
                 href="/profile"
@@ -111,12 +119,15 @@ export default function HomePage() {
             </span>
             <div>
               <h2 className="text-sm font-semibold text-stone-900">
-                Genie Chat &amp; Live Cart Ready
+                Genie Chat, Checkout &amp; Order Tracking Ready
               </h2>
               <p className="mt-1 text-sm text-stone-600">
-                Open Genie Chat to discover safe restaurants, browse menus, update your Live Cart,
-                and inspect real-time MCP tool traces. Interactive order confirmation and
-                high-value browser approval arrive next in Phase 5.3C.
+                Open Genie Chat to discover safe restaurants, update your Live Cart, confirm
+                orders with high-value browser approval when required, or visit{" "}
+                <Link href="/orders" className="font-semibold text-orange-700 underline hover:no-underline">
+                  My Orders
+                </Link>{" "}
+                to track progress and cancel eligible orders.
               </p>
             </div>
           </div>

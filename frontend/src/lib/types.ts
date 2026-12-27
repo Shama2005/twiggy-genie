@@ -347,6 +347,10 @@ export interface OrderResponse {
   updated_at: string;
 }
 
+export interface OrderCancelRequest {
+  reason?: string | null;
+}
+
 export interface OrderListResponse {
   items: OrderResponse[];
   total: number;

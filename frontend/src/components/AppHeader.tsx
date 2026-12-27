@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { LogOut, MessageSquare, Sparkles, User as UserIcon } from "lucide-react";
+import { ClipboardList, LogOut, MessageSquare, Sparkles, User as UserIcon } from "lucide-react";
 import { useState } from "react";
 
 import { useAuth } from "@/context/AuthContext";
@@ -24,12 +24,16 @@ export function AppHeader() {
     }
   }
 
-  const navLinkClass = (href: string) =>
-    `inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-      pathname === href
+  const navLinkClass = (href: string, matchPrefix = false) => {
+    const isActive = matchPrefix
+      ? pathname === href || pathname.startsWith(`${href}/`)
+      : pathname === href;
+    return `inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+      isActive
         ? "bg-orange-50 text-orange-700"
         : "text-stone-600 hover:bg-stone-100 hover:text-stone-900"
     }`;
+  };
 
   return (
     <header className="sticky top-0 z-30 border-b border-stone-200/80 bg-white/90 backdrop-blur-md">
@@ -58,6 +62,10 @@ export function AppHeader() {
               <Link href="/chat" className={navLinkClass("/chat")}>
                 <MessageSquare className="h-4 w-4" aria-hidden="true" />
                 <span>Chat</span>
+              </Link>
+              <Link href="/orders" className={navLinkClass("/orders", true)}>
+                <ClipboardList className="h-4 w-4" aria-hidden="true" />
+                <span>Orders</span>
               </Link>
               <Link href="/profile" className={navLinkClass("/profile")}>
                 <UserIcon className="h-4 w-4" aria-hidden="true" />
