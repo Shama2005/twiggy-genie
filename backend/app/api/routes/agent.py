@@ -163,6 +163,17 @@ async def chat_with_genie(
 
     user_id = current_user.id
     access_token = credentials.credentials
+    profile = current_user.profile
+    user_profile_context: dict[str, Any] | None = (
+        {
+            "city": profile.city,
+            "diet": profile.diet,
+            "allergens": list(profile.allergens or []),
+            "default_budget": profile.default_budget,
+        }
+        if profile is not None
+        else None
+    )
 
     try:
         conversation, lease = store.reserve_or_create(
@@ -214,6 +225,7 @@ async def chat_with_genie(
                     explicit_confirmation_ref=explicit_ref,
                     explicit_cancellation_ref=explicit_cancel_ref,
                     reservation=lease,
+                    user_profile=user_profile_context,
                 ):
                     yield format_sse_event(event)
             finally:

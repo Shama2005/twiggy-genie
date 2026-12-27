@@ -45,7 +45,69 @@ from app.agent.mcp_client import (
     MCPValidationError,
     validate_tool_invocation,
 )
-from app.agent.prompts import GENIE_SYSTEM_PROMPT, wrap_untrusted_tool_result
+from app.agent.prompts import (
+    GENIE_SYSTEM_PROMPT,
+    build_profile_context_block,
+    wrap_untrusted_tool_result,
+)
+
+_PLACEHOLDER_CITY_TOKENS: frozenset[str] = frozenset(
+    {
+        "your_city",
+        "your city",
+        "city_name",
+        "city name",
+        "my_city",
+        "my city",
+        "current_city",
+        "current city",
+        "user_city",
+        "user city",
+        "location",
+        "your_location",
+        "your location",
+        "my_location",
+        "my location",
+        "current_location",
+        "current location",
+        "near_me",
+        "near me",
+        "nearby",
+        "here",
+        "unknown",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "tbd",
+        "todo",
+        "placeholder",
+        "default",
+        "city",
+        "somewhere",
+    }
+)
+
+
+def _is_placeholder_city(value: Any) -> bool:
+    """Return True if a supplied city argument is blank or a known placeholder token."""
+    if value is None:
+        return False
+    if not isinstance(value, str):
+        return False
+    normalized = " ".join(value.strip().lower().split())
+    if not normalized:
+        return True
+    if normalized in _PLACEHOLDER_CITY_TOKENS:
+        return True
+    if (
+        (normalized.startswith("<") and normalized.endswith(">"))
+        or (normalized.startswith("[") and normalized.endswith("]"))
+        or (normalized.startswith("{") and normalized.endswith("}"))
+    ):
+        return True
+    return False
+
 
 _LLM_SEARCH_RESTAURANTS_LIMIT = 6
 _LLM_SEARCH_RESTAURANT_FIELDS: tuple[str, ...] = (
@@ -628,6 +690,7 @@ class AgentOrchestrator:
         explicit_confirmation_ref: str | None = None,
         explicit_cancellation_ref: str | None = None,
         reservation: ConversationLease | None = None,
+        user_profile: dict[str, Any] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Stream AgentEvents for a single authenticated user message.
 
@@ -672,7 +735,26 @@ class AgentOrchestrator:
                 in_flight_resolved = 0
                 seen_mutating_actions: dict[str, str] = {}
                 invalid_arg_attempts_by_tool: dict[str, int] = {}
+                placeholder_city_attempts = 0
                 stop_turn_after_invalid_args = False
+                profile_block = build_profile_context_block(user_profile)
+                system_prompt = (
+                    f"{GENIE_SYSTEM_PROMPT}\n{profile_block}"
+                    if profile_block
+                    else GENIE_SYSTEM_PROMPT
+                )
+                raw_profile_city = (
+                    user_profile.get("city")
+                    if isinstance(user_profile, dict)
+                    else None
+                )
+                resolved_profile_city = (
+                    raw_profile_city.strip()
+                    if isinstance(raw_profile_city, str)
+                    and raw_profile_city.strip()
+                    and not _is_placeholder_city(raw_profile_city)
+                    else None
+                )
                 placed_order_ids_this_turn: set[str] = set()
                 cancelled_order_ids_this_turn: set[str] = set()
                 unknown_cancel_order_ids_this_turn: set[str] = set()
@@ -796,7 +878,7 @@ class AgentOrchestrator:
 
                         for round_idx in range(self._max_tool_rounds + 1):
                             llm_messages = [
-                                {"role": "system", "content": GENIE_SYSTEM_PROMPT},
+                                {"role": "system", "content": system_prompt},
                                 *self._prune_messages(working_messages),
                             ]
                             deltas: list[str] = []
@@ -1114,6 +1196,96 @@ class AgentOrchestrator:
                                 # Deterministic confirmation gate for place_order and cancel_order,
                                 # plus G3 same-turn & cross-turn duplicate/uncertain/conflicting guards.
                                 effective_args = dict(tc.arguments)
+                                # Never forward blank/placeholder cities (e.g., "your_city") to MCP.
+                                if (
+                                    tc.name == "search_restaurants"
+                                    and "city" in effective_args
+                                    and _is_placeholder_city(effective_args.get("city"))
+                                ):
+                                    if resolved_profile_city is not None:
+                                        effective_args["city"] = resolved_profile_city
+                                        safe_args = redact_sensitive_data(effective_args)
+                                    else:
+                                        placeholder_city_attempts += 1
+                                        city_err = (
+                                            "Placeholder city values are not permitted and no "
+                                            "city is set on your profile. Ask the user which "
+                                            "city they want to search."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": city_err,
+                                                "detail": (
+                                                    "Call was rejected before execution and did "
+                                                    "not run. Ask the user concisely for their "
+                                                    "city; do not retry with a placeholder city."
+                                                ),
+                                            },
+                                        )
+                                        if placeholder_city_attempts >= 2:
+                                            for leftover in in_flight_batch[in_flight_resolved:]:
+                                                working_messages.append(
+                                                    {
+                                                        "role": "tool",
+                                                        "tool_call_id": leftover.id,
+                                                        "tool_name": leftover.name,
+                                                        "content": wrap_untrusted_tool_result(
+                                                            leftover.name,
+                                                            {
+                                                                "outcome": "not_started",
+                                                                "error": (
+                                                                    "Turn ended waiting for a "
+                                                                    "valid city from the user."
+                                                                ),
+                                                            },
+                                                            is_error=True,
+                                                        ),
+                                                    }
+                                                )
+                                            fallback = (
+                                                "Which city would you like me to search in? "
+                                                "Please share a city name (for example, Bengaluru "
+                                                "or Mumbai)."
+                                            )
+                                            final_text = fallback
+                                            working_messages.append(
+                                                {"role": "assistant", "content": final_text}
+                                            )
+                                            in_flight_batch = []
+                                            in_flight_resolved = 0
+                                            completed_ok = True
+                                            stop_turn_after_invalid_args = True
+                                            conversation.messages = self._prune_messages(
+                                                working_messages
+                                            )
+                                            self._store.touch(conversation)
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": city_err,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="assistant_delta",
+                                                data={"content": fallback},
+                                            )
+                                            break
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": city_err,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
+
                                 action_sig: str | None = None
                                 action_target_id: str | None = None
                                 expected_place_total: int | None = None
