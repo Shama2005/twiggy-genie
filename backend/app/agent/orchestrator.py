@@ -369,6 +369,7 @@ class AgentOrchestrator:
                                     data={
                                         "tool_name": response.tool_calls[0].name,
                                         "message": "Maximum tool-call rounds reached.",
+                                        "outcome": "rejected_before_execution",
                                     },
                                 )
                                 yield AgentEvent(
@@ -398,6 +399,7 @@ class AgentOrchestrator:
                                             f"Tool-call batch rejected: exceeds maximum of "
                                             f"{self._max_tool_calls_per_turn} tool calls per turn."
                                         ),
+                                        "outcome": "rejected_before_execution",
                                     },
                                 )
                                 yield AgentEvent(
@@ -446,6 +448,7 @@ class AgentOrchestrator:
                                             "tool_call_id": tc.id,
                                             "tool_name": tc.name,
                                             "message": err_msg,
+                                            "outcome": "rejected_before_execution",
                                         },
                                     )
                                     continue
@@ -480,6 +483,7 @@ class AgentOrchestrator:
                                                 "tool_call_id": tc.id,
                                                 "tool_name": tc.name,
                                                 "message": err_msg,
+                                                "outcome": "rejected_before_execution",
                                             },
                                         )
                                         continue
@@ -531,6 +535,7 @@ class AgentOrchestrator:
                                             "tool_call_id": tc.id,
                                             "tool_name": tc.name,
                                             "message": err_msg,
+                                            "outcome": "outcome_unknown",
                                         },
                                     )
                                     continue
@@ -556,6 +561,7 @@ class AgentOrchestrator:
                                             "tool_call_id": tc.id,
                                             "tool_name": tc.name,
                                             "message": err_msg,
+                                            "outcome": "executed_error",
                                         },
                                     )
                                     continue

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { LogOut, Sparkles, User as UserIcon } from "lucide-react";
+import { LogOut, MessageSquare, Sparkles, User as UserIcon } from "lucide-react";
 import { useState } from "react";
 
 import { useAuth } from "@/context/AuthContext";
@@ -54,6 +54,10 @@ export function AppHeader() {
             <>
               <Link href="/" className={navLinkClass("/")}>
                 Home
+              </Link>
+              <Link href="/chat" className={navLinkClass("/chat")}>
+                <MessageSquare className="h-4 w-4" aria-hidden="true" />
+                <span>Chat</span>
               </Link>
               <Link href="/profile" className={navLinkClass("/profile")}>
                 <UserIcon className="h-4 w-4" aria-hidden="true" />

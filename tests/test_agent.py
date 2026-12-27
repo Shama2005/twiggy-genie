@@ -598,7 +598,11 @@ def test_max_tool_rounds_strictly_enforced(agent_env: dict[str, Any]) -> None:
     started = [d for n, d in events if n == "tool_call_started"]
     assert len(started) == get_settings().agent_max_tool_rounds == 6
     assert any(
-        n == "tool_error" and "Maximum tool-call rounds" in d["message"] for n, d in events
+        n == "tool_error"
+        and "Maximum tool-call rounds" in d["message"]
+        and d.get("outcome") == "rejected_before_execution"
+        and "tool_call_id" not in d
+        for n, d in events
     )
     assert events[-1] == ("done", {"status": "ok"})
 
@@ -1217,7 +1221,13 @@ def test_m3_oversized_tool_call_batch_rejected_without_partial_execution(agent_e
     resp = client.post("/api/agent/chat", headers=headers, json={"message": "Add 13 times."})
     events = _parse_sse(resp.text)
     assert [d for n, d in events if n == "tool_call_started"] == []
-    assert any(n == "tool_error" and "exceeds maximum" in d["message"] for n, d in events)
+    assert any(
+        n == "tool_error"
+        and "exceeds maximum" in d["message"]
+        and d.get("outcome") == "rejected_before_execution"
+        and "tool_call_id" not in d
+        for n, d in events
+    )
     assert events[-1] == ("done", {"status": "ok"})
 
 
@@ -2667,6 +2677,8 @@ def test_tool_error_paths_persist_classified_outcomes_before_yield() -> None:
         snap_tools_v = [m for m in snap_v if m.get("role") == "tool"]
         assert [m["tool_name"] for m in snap_tools_v] == ["add_to_cart", "view_cart"]
         assert "rejected_before_execution" in snap_tools_v[0]["content"]
+        assert ev_v["outcome"] == "rejected_before_execution"
+        assert ev_v["tool_call_id"] == "v1"
         assert "did not run" in snap_tools_v[0]["content"].lower()
         assert "not_started" in snap_tools_v[1]["content"]
         note_v = next(
@@ -2701,6 +2713,8 @@ def test_tool_error_paths_persist_classified_outcomes_before_yield() -> None:
         snap_tools_g = [m for m in snap_g if m.get("role") == "tool"]
         assert [m["tool_name"] for m in snap_tools_g] == ["place_order", "view_cart"]
         assert "rejected_before_execution" in snap_tools_g[0]["content"]
+        assert ev_g["outcome"] == "rejected_before_execution"
+        assert ev_g["tool_call_id"] == "g1"
         assert "did not run" in snap_tools_g[0]["content"].lower()
         assert "not_started" in snap_tools_g[1]["content"]
         note_g = next(
@@ -2723,6 +2737,8 @@ def test_tool_error_paths_persist_classified_outcomes_before_yield() -> None:
         snap_tools_e = [m for m in snap_e if m.get("role") == "tool"]
         assert [m["tool_name"] for m in snap_tools_e] == ["add_to_cart", "view_cart"]
         assert "executed_error" in snap_tools_e[0]["content"]
+        assert ev_e["outcome"] == "executed_error"
+        assert ev_e["tool_call_id"] == "e1"
         assert "allergen peanut" in snap_tools_e[0]["content"].lower()
         assert "before this tool call ran" not in snap_tools_e[0]["content"].lower()
         assert "not_started" in snap_tools_e[1]["content"]
@@ -2746,6 +2762,8 @@ def test_tool_error_paths_persist_classified_outcomes_before_yield() -> None:
         snap_tools_t = [m for m in snap_t if m.get("role") == "tool"]
         assert [m["tool_name"] for m in snap_tools_t] == ["add_to_cart", "view_cart"]
         assert "outcome_unknown" in snap_tools_t[0]["content"]
+        assert ev_t["outcome"] == "outcome_unknown"
+        assert ev_t["tool_call_id"] == "t1"
         assert "may already have executed" in snap_tools_t[0]["content"].lower()
         assert "do not automatically retry" in snap_tools_t[0]["content"].lower()
         assert "inspect the current cart or order state" in snap_tools_t[0]["content"].lower()
@@ -2783,6 +2801,8 @@ def test_tool_error_paths_persist_classified_outcomes_before_yield() -> None:
         snap_tools_tr = [m for m in snap_tr if m.get("role") == "tool"]
         assert [m["tool_name"] for m in snap_tools_tr] == ["place_order", "view_cart"]
         assert "outcome_unknown" in snap_tools_tr[0]["content"]
+        assert ev_tr["outcome"] == "outcome_unknown"
+        assert ev_tr["tool_call_id"] == "tr1"
         assert "may already have executed" in snap_tools_tr[0]["content"].lower()
         assert "do not automatically retry" in snap_tools_tr[0]["content"].lower()
         assert "not_started" in snap_tools_tr[1]["content"]

@@ -4,6 +4,7 @@ import Link from "next/link";
 import {
   ArrowRight,
   Lock,
+  MessageSquare,
   ShieldCheck,
   Sparkles,
   UserCheck,
@@ -41,13 +42,22 @@ export default function HomePage() {
                 Genie.
               </p>
             </div>
-            <Link
-              href="/profile"
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-orange-700"
-            >
-              Manage Profile
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
-            </Link>
+            <div className="flex flex-wrap gap-2.5">
+              <Link
+                href="/chat"
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-orange-700"
+              >
+                <MessageSquare className="h-4 w-4" aria-hidden="true" />
+                Open Genie Chat
+              </Link>
+              <Link
+                href="/profile"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-sm font-semibold text-stone-800 transition-colors hover:bg-stone-50"
+              >
+                Manage Profile
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </Link>
+            </div>
           </div>
 
           <dl className="mt-6 grid gap-4 border-t border-stone-100 pt-6 sm:grid-cols-3">
@@ -101,13 +111,12 @@ export default function HomePage() {
             </span>
             <div>
               <h2 className="text-sm font-semibold text-stone-900">
-                Phase 5.3A Foundation Active
+                Genie Chat &amp; Live Cart Ready
               </h2>
               <p className="mt-1 text-sm text-stone-600">
-                Authentication, strict single-origin CORS, HttpOnly browser session cookies,
-                profile management, and the read-only cart preview foundation are wired up. The
-                conversational Genie chat interface, live MCP tool trace, cart drawer, and
-                high-value order approval screens come next in Phases 5.3B and 5.3C.
+                Open Genie Chat to discover safe restaurants, browse menus, update your Live Cart,
+                and inspect real-time MCP tool traces. Interactive order confirmation and
+                high-value browser approval arrive next in Phase 5.3C.
               </p>
             </div>
           </div>

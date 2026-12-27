@@ -352,7 +352,7 @@ export interface OrderListResponse {
   total: number;
 }
 
-// --- Agent (metadata only in Phase 5.3A) ---
+// --- Agent (Phase 5.3B chat, SSE events, tool trace) ---
 
 export interface AgentPendingConfirmationSummary {
   confirmation_ref: string;
@@ -369,4 +369,138 @@ export interface AgentConversationMetadata {
   created_at: string;
   updated_at: string;
   pending_confirmation: AgentPendingConfirmationSummary | null;
+}
+
+export interface AgentChatRequest {
+  message: string;
+  conversation_id?: string | null;
+  explicit_confirmation?: { confirmation_ref: string } | null;
+}
+
+export type ToolErrorOutcome =
+  | "rejected_before_execution"
+  | "executed_error"
+  | "outcome_unknown"
+  | "not_started";
+
+export type AgentErrorCode =
+  | "mcp_auth_error"
+  | "mcp_timeout"
+  | "mcp_error"
+  | "llm_timeout"
+  | "llm_error"
+  | "internal_error";
+
+export interface ConversationInitEventData {
+  conversation_id: string;
+  turn_index: number;
+}
+
+export interface AssistantDeltaEventData {
+  content: string;
+}
+
+export interface ToolCallStartedEventData {
+  tool_call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface ToolCallCompletedEventData {
+  tool_call_id: string;
+  tool_name: string;
+  result: unknown;
+}
+
+export interface ToolErrorEventData {
+  tool_call_id?: string;
+  tool_name: string;
+  message: string;
+  outcome?: ToolErrorOutcome;
+}
+
+export type OrderPreviewEventData = OrderPreviewResponse;
+
+export interface FinalResponseEventData {
+  conversation_id: string;
+  turn_index: number;
+  content: string;
+  tool_calls_count: number;
+}
+
+export interface AgentErrorEventData {
+  code?: AgentErrorCode;
+  message: string;
+}
+
+export interface DoneEventData {
+  status: "ok" | "error";
+}
+
+export type AgentSSEEvent =
+  | { event: "conversation_init"; data: ConversationInitEventData }
+  | { event: "assistant_delta"; data: AssistantDeltaEventData }
+  | { event: "tool_call_started"; data: ToolCallStartedEventData }
+  | { event: "tool_call_completed"; data: ToolCallCompletedEventData }
+  | { event: "tool_error"; data: ToolErrorEventData }
+  | { event: "order_preview"; data: OrderPreviewEventData }
+  | { event: "final_response"; data: FinalResponseEventData }
+  | { event: "error"; data: AgentErrorEventData }
+  | { event: "done"; data: DoneEventData };
+
+export type ToolTraceStatus =
+  | "running"
+  | "completed"
+  | "rejected_before_execution"
+  | "executed_error"
+  | "outcome_unknown";
+
+export interface ToolTraceEntry {
+  key: string;
+  tool_call_id: string | null;
+  tool_name: string;
+  turn_index: number;
+  status: ToolTraceStatus;
+  outcome: ToolErrorOutcome | null;
+  arguments: Record<string, unknown>;
+  result: unknown | null;
+  summary: string | null;
+  error_message: string | null;
+  started_at: string;
+  updated_at: string;
+}
+
+export type StreamStatus = "idle" | "streaming" | "cancelling";
+
+/** Memory-only display preview snapshot (never persisted to web storage). */
+export interface ActiveOrderPreview {
+  cart_id: string | null;
+  cart_version: number | null;
+  restaurant_id: string | null;
+  items: OrderPreviewItemResponse[];
+  subtotal: number;
+  total: number;
+  delivery_address: string;
+  delivery_city: string;
+  eta_minutes: number | null;
+  eta_basis: ETABasis | null;
+  default_budget: number | null;
+  exceeds_default_budget: boolean;
+  requires_extra_confirmation: boolean;
+  confirmation_ref: string | null;
+  expires_at: string | null;
+  warnings: string[];
+  validation_errors: string[];
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  turn_index: number | null;
+  created_at: string;
+  is_streaming?: boolean;
+  is_incomplete?: boolean;
+  error_message?: string | null;
+  order_preview?: ActiveOrderPreview | null;
 }
