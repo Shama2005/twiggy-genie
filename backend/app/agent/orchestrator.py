@@ -7,16 +7,28 @@ model mixes prose with `tool_calls` or when a secret pattern splits across chunk
 """
 
 import hmac
+import json
 import logging
+import math
+import re
+import uuid
 from collections.abc import AsyncIterator, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 from app.agent.conversations import (
+    DEFAULT_MAX_HISTORY_CHARS,
+    DEFAULT_MAX_HISTORY_MESSAGES,
+    DEFAULT_MAX_MESSAGE_CHARS,
     Conversation,
     ConversationLease,
     ConversationStore,
+    PendingCancellation,
     PendingConfirmation,
+    UncertainMutationRecord,
+    generate_cancellation_confirmation_ref,
+    prune_conversation_messages,
 )
 from app.agent.events import (
     AgentEvent,
@@ -37,21 +49,357 @@ from app.agent.prompts import GENIE_SYSTEM_PROMPT, wrap_untrusted_tool_result
 
 _logger = logging.getLogger(__name__)
 
-_TERMINAL_PLACE_ORDER_ERROR_MARKERS = (
-    "already been used",
-    "expired",
-    "cart changed",
-    "order details changed",
-    "not found",
-    "unavailable",
-    "delivery address is required",
-    "allergen",
-    "diet",
-    "vegetarian",
-    "jain",
-    "egg",
-    "empty",
+# G8: Structured trusted domain error codes (never inferred from untrusted message substrings).
+_PRESERVE_PENDING_CONFIRMATION_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "HIGH_VALUE_APPROVAL_REQUIRED",
+        "ORDER_CONFLICT_CONCURRENT",
+    }
 )
+_TERMINAL_PLACE_ORDER_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "CONFIRMATION_NOT_FOUND",
+        "CONFIRMATION_ALREADY_USED",
+        "CONFIRMATION_EXPIRED",
+        "CART_CHANGED",
+        "ORDER_DETAILS_CHANGED",
+        "ORDER_VALIDATION_FAILED",
+        "USER_NOT_FOUND",
+        "CART_VALIDATION_ERROR",
+    }
+)
+_CANCELLABLE_ORDER_STATUSES: frozenset[str] = frozenset({"PLACED", "ACCEPTED"})
+_VALID_ORDER_STATUSES: frozenset[str] = frozenset(
+    {"PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"}
+)
+_MUTATING_TOOLS: frozenset[str] = frozenset(
+    {"add_to_cart", "preview_order", "place_order", "cancel_order"}
+)
+
+# G4: Conservative negation-aware patterns detecting claims that an order was placed
+# (including common paraphrases). Used strictly as defense-in-depth when placement_status == "none";
+# when placement was attempted or succeeded, responses are enforced deterministically from state.
+_ORDER_PLACED_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\border\s+(?:has\s+been|is|was)\s+(?:successfully\s+)?(?:placed|confirmed|submitted|booked|accepted|locked\s+in|finalized|completed)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:successfully|already)\s+(?:placed|submitted|confirmed|booked)\s+(?:your|the)\s+order\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i(?:'ve|\s+have)\s+)?(?:placed|submitted|booked|confirmed)\s+(?:your|the)\s+order\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\border\s+(?:status\s*:\s*)?placed\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:your\s+)?(?:food|meal|dinner|lunch|breakfast|order)\s+(?:is|are)\s+(?:now\s+)?(?:on\s+(?:the|its)\s+way|heading\s+(?:your|over)\s+way|being\s+prepared|locked\s+in)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:the\s+)?(?:kitchen|restaurant)\s+(?:is|has\s+started)\s+(?:now\s+)?preparing\s+your\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bcheckout\s+(?:is\s+)?(?:complete|completed|done|finished|successful)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:all\s+set|good\s+to\s+go)[!.,\s]+.{0,40}\b(?:ordered|placed|on\s+(?:the|its)\s+way|kitchen|preparing|confirmed)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:thank\s+you|thanks)\s+for\s+(?:your|placing\s+your)\s+order\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bpayment\s+(?:is\s+|has\s+been\s+)?(?:received|succeeded|complete|completed|confirmed)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bsent\s+(?:your|the)\s+order\s+to\s+the\s+(?:kitchen|restaurant)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\byour\s+order\s+id\s*(?:is|:)\s*#?[A-Za-z0-9_-]{4,}\b", re.IGNORECASE),
+    re.compile(r"\border\s*(?:id|#)\s*[:=]?\s*(?:ord[_-][A-Za-z0-9_-]+|[0-9a-f]{8}-[0-9a-f-]{27})\b", re.IGNORECASE),
+)
+_NEGATION_BEFORE_CLAIM_RE = re.compile(
+    r"(?:\bnot|\bnever|\bno|\bcannot|\bcan't|\bcouldn't|\bcould\s+not|\bhasn't|\bhas\s+not|\bwasn't|\bwas\s+not|\bunless|\bbefore|\buntil|\bfailed\s+to|\bunable\s+to|\bwithout|\bonce)\s+(?:\w+\s+){0,4}$",
+    re.IGNORECASE,
+)
+_ORDER_ID_MENTION_RE = re.compile(
+    r"\b(?:ord[_-][A-Za-z0-9_-]{3,}|order\s*(?:id|#)\s*[:=]?\s*#?([A-Za-z0-9_-]{4,}))",
+    re.IGNORECASE,
+)
+_ORDER_CANCELLED_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\border(?:\s+#?[A-Za-z0-9-]{4,})?\s+(?:has\s+been|is|was)\s+(?:now\s+)?(?:successfully\s+)?cancell?ed\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:successfully|already)\s+cancell?ed\s+(?:your|the)\s+order\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i(?:'ve|\s+have)\s+)?cancell?ed\s+(?:your|the)\s+order\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\border\s+(?:status\s*:\s*)?cancell?ed\b", re.IGNORECASE),
+    re.compile(
+        r"\bcancellation\s+(?:is\s+|has\s+been\s+)?(?:complete|completed|confirmed|successful|succeeded|done)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _claims_order_cancelled(
+    text: str,
+    *,
+    verified_existing_orders: dict[str, str] | None = None,
+) -> bool:
+    """Return True when assistant prose positively claims an order has been cancelled."""
+    if not text:
+        return False
+    verified_lower = {
+        k.strip().lower(): v.strip().upper()
+        for k, v in (verified_existing_orders or {}).items()
+    }
+    for pattern in _ORDER_CANCELLED_CLAIM_PATTERNS:
+        for match in pattern.finditer(text):
+            prefix = text[max(0, match.start() - 48) : match.start()]
+            if _NEGATION_BEFORE_CLAIM_RE.search(prefix):
+                continue
+            # Allow factual status readback only for an order verified as CANCELLED in this turn.
+            if verified_lower:
+                window = text[
+                    max(0, match.start() - 80) : min(len(text), match.end() + 80)
+                ].lower()
+                if any(oid in window and st == "CANCELLED" for oid, st in verified_lower.items()):
+                    continue
+            return True
+    return False
+
+
+def _claims_order_placed(
+    text: str,
+    *,
+    verified_existing_orders: dict[str, str] | None = None,
+) -> bool:
+    """Return True when assistant prose positively claims an order has been placed."""
+    if not text:
+        return False
+    verified_lower = {k.strip().lower(): v.strip().upper() for k, v in (verified_existing_orders or {}).items()}
+    for pattern in _ORDER_PLACED_CLAIM_PATTERNS:
+        for match in pattern.finditer(text):
+            prefix = text[max(0, match.start() - 48) : match.start()]
+            if _NEGATION_BEFORE_CLAIM_RE.search(prefix):
+                continue
+            # Allow factual status readback for an order explicitly verified via track_order in this turn.
+            matched_lower = match.group(0).lower()
+            if verified_lower and ("order status" in matched_lower or "order is" in matched_lower or "order id" in matched_lower):
+                window = text[max(0, match.start() - 80) : min(len(text), match.end() + 80)].lower()
+                if any(oid in window and st == "PLACED" for oid, st in verified_lower.items()):
+                    continue
+            return True
+    return False
+
+
+def _mentions_fabricated_order_id(
+    text: str,
+    verified_order_ids: set[str],
+) -> bool:
+    """Return True if prose mentions an order-ID-like token not in `verified_order_ids`."""
+    if not text:
+        return False
+    verified_lower = {oid.strip().lower() for oid in verified_order_ids if oid.strip()}
+    for match in _ORDER_ID_MENTION_RE.finditer(text):
+        token = (match.group(1) or match.group(0)).strip().lstrip("#")
+        if token.lower() not in verified_lower:
+            return True
+    return False
+
+
+def _canonical_mutating_signature(tool_name: str, args: dict[str, Any]) -> str:
+    """Build a deterministic canonical action key for per-turn duplicate detection."""
+    if tool_name == "add_to_cart":
+        normalized: dict[str, Any] = {
+            "dish_id": str(args.get("dish_id", "")).strip(),
+            "quantity": args.get("quantity"),
+            "replace_quantity": bool(args.get("replace_quantity", False)),
+        }
+    elif tool_name == "cancel_order":
+        raw_reason = args.get("reason")
+        clean_reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+        normalized = {
+            "order_id": str(args.get("order_id", "")).strip(),
+            "reason": clean_reason,
+        }
+    elif tool_name == "place_order":
+        normalized = {"confirmation_id": str(args.get("confirmation_id", "")).strip()}
+    elif tool_name == "preview_order":
+        normalized = {}
+    else:
+        normalized = dict(args)
+    return f"{tool_name}:{json.dumps(normalized, sort_keys=True, separators=(',', ':'), ensure_ascii=False)}"
+
+
+def _is_valid_backend_order_id(order_id: Any) -> bool:
+    """Return True only when `order_id` matches the canonical backend UUID4 string format."""
+    if not isinstance(order_id, str) or not order_id or order_id != order_id.strip():
+        return False
+    try:
+        parsed = uuid.UUID(order_id)
+    except (ValueError, AttributeError):
+        return False
+    return parsed.version == 4 and str(parsed) == order_id
+
+
+def _to_exact_decimal(value: Any) -> Decimal | None:
+    """Convert an int, finite float, or finite Decimal to an exact Decimal (rejecting bool/NaN/Inf)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Decimal(str(value))
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    return None
+
+
+def _validate_verified_placed_order(
+    data: Any,
+    *,
+    expected_total: int | float | Decimal | None = None,
+    expected_restaurant_id: str | None = None,
+    stale_order_ids: set[str] | None = None,
+) -> tuple[str, str, int] | None:
+    """Strictly validate an MCP `place_order` success response.
+
+    Returns `(order_id, status, exact_total_int)` only when every invariant holds:
+    - `data` is a dict.
+    - `id` is a canonical backend UUID4 string and not already seen as an earlier/stale order.
+    - `status` is explicitly present, valid in `_VALID_ORDER_STATUSES`, and exactly `"PLACED"`.
+    - `total` is present, numeric (not bool), finite (no NaN/Inf), strictly positive, exact
+      whole INR amount, and exactly equal to `expected_total` (no floating-point tolerance).
+    - If `expected_restaurant_id` is not None, `data["restaurant_id"]` must be present,
+      a non-empty string, and exactly equal to `expected_restaurant_id`.
+    """
+    if not isinstance(data, dict):
+        return None
+
+    order_id = data.get("id")
+    if not _is_valid_backend_order_id(order_id):
+        return None
+    if stale_order_ids and order_id in stale_order_ids:
+        return None
+
+    status = data.get("status")
+    if not isinstance(status, str) or status not in _VALID_ORDER_STATUSES or status != "PLACED":
+        return None
+
+    total_dec = _to_exact_decimal(data.get("total"))
+    if total_dec is None or total_dec <= 0 or total_dec != total_dec.to_integral_value():
+        return None
+
+    if expected_total is not None:
+        expected_dec = _to_exact_decimal(expected_total)
+        if expected_dec is None or total_dec != expected_dec:
+            return None
+
+    if expected_restaurant_id is not None:
+        actual_restaurant_id = data.get("restaurant_id")
+        if (
+            not isinstance(actual_restaurant_id, str)
+            or not actual_restaurant_id.strip()
+            or actual_restaurant_id != expected_restaurant_id
+        ):
+            return None
+
+    return order_id, status, int(total_dec)
+
+
+def _is_verified_placed_order(data: Any) -> bool:
+    """Validate strictly that an MCP `place_order` payload proves a placed order."""
+    return _validate_verified_placed_order(data) is not None
+
+
+def _validate_verified_tracked_order(
+    data: Any,
+    *,
+    expected_order_id: Any,
+) -> tuple[str, str] | None:
+    """Strictly validate an MCP `track_order` response.
+
+    Returns `(order_id, status)` only when every invariant holds:
+    - `expected_order_id` is a canonical backend UUID4 string.
+    - `data` is a dict.
+    - `data["id"]` is a canonical backend UUID4 string strictly equal to `expected_order_id`
+      (no `str()` coercion, no fallback).
+    - `data["status"]` is a `str` belonging to `_VALID_ORDER_STATUSES`
+      (no `str()` coercion or case-folding).
+    """
+    if not _is_valid_backend_order_id(expected_order_id):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    actual_order_id = data.get("id")
+    if not _is_valid_backend_order_id(actual_order_id) or actual_order_id != expected_order_id:
+        return None
+
+    status = data.get("status")
+    if not isinstance(status, str) or status not in _VALID_ORDER_STATUSES:
+        return None
+
+    return actual_order_id, status
+
+
+def _authoritative_placement_correction(status: str) -> str:
+    if status == "unknown":
+        return (
+            "I could not confirm whether your order was placed because the request outcome "
+            "is uncertain. Please check your Order History before retrying to avoid duplicate orders."
+        )
+    if status == "failed":
+        return (
+            "Your order was not placed because the order placement request failed on the server. "
+            "Please review the error details above and check your cart or Order History before trying again."
+        )
+    if status == "rejected":
+        return (
+            "Your order has not been placed because the placement request was rejected before execution. "
+            "Please review your order preview and explicitly confirm placement first."
+        )
+    return (
+        "No order has been placed in this turn. "
+        "To place an order, please preview your cart and explicitly confirm placement."
+    )
+
+
+def _authoritative_cancellation_correction(status: str) -> str:
+    if status == "unknown":
+        return (
+            "I could not confirm whether your order was cancelled because the request outcome "
+            "is uncertain. Please check your Order History before retrying."
+        )
+    if status == "failed":
+        return (
+            "Your order was not cancelled because the cancellation request failed on the server. "
+            "Please review the error details above and check your Order History before trying again."
+        )
+    if status == "rejected":
+        return (
+            "Your order has not been cancelled because the cancellation request was rejected "
+            "before execution. Please review your order status and explicitly confirm cancellation first."
+        )
+    return (
+        "No order has been cancelled in this turn. "
+        "Please check your Order History to verify the current status of your order."
+    )
 
 
 def _utc_now() -> datetime:
@@ -94,16 +442,17 @@ def _build_assistant_tool_call_message(
     }
 
 
-def _should_clear_pending_on_place_order_error(error_message: str) -> bool:
-    """Return True when a place_order error indicates the pending confirmation is unusable.
+def _should_clear_pending_on_place_order_error(error_code: str | None) -> bool:
+    """Return True only when a trusted structured error code indicates terminal confirmation failure.
 
-    High-value orders awaiting interactive browser approval MUST preserve `pending_confirmation`
-    so the user can approve in the browser and place without losing the confirmation reference.
+    High-value approval errors and transient conflicts ALWAYS preserve `pending_confirmation`.
+    Untrusted error text is never inspected.
     """
-    msg = error_message.lower()
-    if "browser approval" in msg or "orders above" in msg:
+    if error_code is None:
         return False
-    return any(marker in msg for marker in _TERMINAL_PLACE_ORDER_ERROR_MARKERS)
+    if error_code in _PRESERVE_PENDING_CONFIRMATION_ERROR_CODES:
+        return False
+    return error_code in _TERMINAL_PLACE_ORDER_ERROR_CODES
 
 
 def _check_place_order_confirmation(
@@ -156,6 +505,10 @@ class AgentOrchestrator:
         conversation_store: ConversationStore,
         max_tool_rounds: int = 6,
         max_tool_calls_per_turn: int = 12,
+        cancellation_confirmation_ttl_seconds: int = 300,
+        max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES,
+        max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        max_message_chars: int = DEFAULT_MAX_MESSAGE_CHARS,
         frontend_origin: str | None = None,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
@@ -163,13 +516,33 @@ class AgentOrchestrator:
             raise ValueError("max_tool_rounds must be at least 1.")
         if max_tool_calls_per_turn < 1:
             raise ValueError("max_tool_calls_per_turn must be at least 1.")
+        if cancellation_confirmation_ttl_seconds < 1:
+            raise ValueError("cancellation_confirmation_ttl_seconds must be at least 1.")
+        if max_history_messages < 2:
+            raise ValueError("max_history_messages must be at least 2.")
+        if max_history_chars < 500:
+            raise ValueError("max_history_chars must be at least 500.")
+        if max_message_chars < 200:
+            raise ValueError("max_message_chars must be at least 200.")
         self._llm = llm_client
         self._mcp = mcp_client
         self._store = conversation_store
         self._max_tool_rounds = max_tool_rounds
         self._max_tool_calls_per_turn = max_tool_calls_per_turn
+        self._cancellation_ttl_seconds = cancellation_confirmation_ttl_seconds
+        self._max_history_messages = max_history_messages
+        self._max_history_chars = max_history_chars
+        self._max_message_chars = max_message_chars
         self._frontend_origin = frontend_origin
         self._clock = clock
+
+    def _prune_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return prune_conversation_messages(
+            messages,
+            max_messages=self._max_history_messages,
+            max_chars=self._max_history_chars,
+            max_message_chars=self._max_message_chars,
+        )
 
     async def run_turn(
         self,
@@ -179,6 +552,7 @@ class AgentOrchestrator:
         conversation: Conversation,
         user_message: str,
         explicit_confirmation_ref: str | None = None,
+        explicit_cancellation_ref: str | None = None,
         reservation: ConversationLease | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Stream AgentEvents for a single authenticated user message.
@@ -222,6 +596,18 @@ class AgentOrchestrator:
                 tool_outcome_uncertain = False
                 in_flight_batch: list[LLMToolCall] = []
                 in_flight_resolved = 0
+                seen_mutating_actions: dict[str, str] = {}
+                placed_order_ids_this_turn: set[str] = set()
+                cancelled_order_ids_this_turn: set[str] = set()
+                unknown_cancel_order_ids_this_turn: set[str] = set()
+                placement_status_this_turn = "none"
+                verified_placed_order_id: str | None = None
+                verified_placed_order_status: str | None = None
+                verified_placed_order_total: int | None = None
+                cancellation_status_this_turn = "none"
+                verified_cancelled_order_id: str | None = None
+                verified_cancelled_order_status: str | None = None
+                verified_existing_orders_this_turn: dict[str, str] = {}
                 final_text = ""
                 completed_ok = False
 
@@ -232,6 +618,7 @@ class AgentOrchestrator:
                         snapshot.append(
                             {
                                 "role": "tool",
+                                "tool_call_id": leftover.id,
                                 "tool_name": leftover.name,
                                 "content": wrap_untrusted_tool_result(
                                     leftover.name,
@@ -256,6 +643,7 @@ class AgentOrchestrator:
                     working_messages.append(
                         {
                             "role": "tool",
+                            "tool_call_id": tc.id,
                             "tool_name": tc.name,
                             "content": wrap_untrusted_tool_result(
                                 tc.name, payload, is_error=True
@@ -266,7 +654,7 @@ class AgentOrchestrator:
                     if has_uncertain_outcome:
                         tool_outcome_uncertain = True
                     in_flight_resolved += 1
-                    conversation.messages = (
+                    conversation.messages = self._prune_messages(
                         list(working_messages)
                         if in_flight_resolved >= len(in_flight_batch)
                         else _snapshot_balanced_messages()
@@ -282,6 +670,7 @@ class AgentOrchestrator:
                         working_messages.append(
                             {
                                 "role": "tool",
+                                "tool_call_id": leftover.id,
                                 "tool_name": leftover.name,
                                 "content": wrap_untrusted_tool_result(
                                     leftover.name,
@@ -321,7 +710,7 @@ class AgentOrchestrator:
                             "recorded tool results above before deciding what to do next."
                         )
                     working_messages.append({"role": "assistant", "content": note})
-                    conversation.messages = working_messages
+                    conversation.messages = self._prune_messages(working_messages)
                     self._store.touch(conversation)
 
                 try:
@@ -332,7 +721,7 @@ class AgentOrchestrator:
                         for round_idx in range(self._max_tool_rounds + 1):
                             llm_messages = [
                                 {"role": "system", "content": GENIE_SYSTEM_PROMPT},
-                                *working_messages,
+                                *self._prune_messages(working_messages),
                             ]
                             deltas: list[str] = []
 
@@ -348,10 +737,85 @@ class AgentOrchestrator:
 
                             # Final answer — no tool calls requested.
                             if not response.tool_calls:
-                                for chunk in deltas:
+                                # G4: Enforce authoritative order-placement truth over LLM prose.
+                                # Buffered deltas are NEVER emitted before these checks complete.
+                                output_chunks = [redact_sensitive_text(chunk) for chunk in deltas]
+                                combined_output = f"{safe_content}\n{''.join(output_chunks)}"
+                                if (
+                                    placement_status_this_turn == "placed"
+                                    and verified_placed_order_id is not None
+                                    and verified_placed_order_status == "PLACED"
+                                ):
+                                    # Deterministic verified summary preserves exact backend ID/status/total
+                                    # and prevents fabricated IDs or misleading delta text.
+                                    total_note = (
+                                        f" (total ₹{verified_placed_order_total})"
+                                        if verified_placed_order_total is not None
+                                        else ""
+                                    )
+                                    safe_content = (
+                                        f"Your order has been placed. Order ID: "
+                                        f"{verified_placed_order_id}, status: "
+                                        f"{verified_placed_order_status}{total_note}."
+                                    )
+                                    output_chunks = [safe_content]
+                                elif placement_status_this_turn in {"rejected", "failed", "unknown"}:
+                                    # Authoritative state-based override (does not rely on regexes).
+                                    safe_content = _authoritative_placement_correction(
+                                        placement_status_this_turn
+                                    )
+                                    output_chunks = [safe_content]
+                                elif explicit_confirmation_ref is not None:
+                                    # Explicit confirmation submitted, yet no verified placement ran.
+                                    safe_content = _authoritative_placement_correction("none")
+                                    output_chunks = [safe_content]
+                                elif _claims_order_placed(
+                                    combined_output,
+                                    verified_existing_orders=verified_existing_orders_this_turn,
+                                ) or _mentions_fabricated_order_id(
+                                    combined_output,
+                                    set(verified_existing_orders_this_turn.keys()),
+                                ):
+                                    safe_content = _authoritative_placement_correction("none")
+                                    output_chunks = [safe_content]
+                                # Deterministic cancellation-success truth guard (mirrors placement guard).
+                                if cancellation_status_this_turn == "unknown":
+                                    safe_content = _authoritative_cancellation_correction("unknown")
+                                    output_chunks = [safe_content]
+                                elif cancellation_status_this_turn == "failed":
+                                    safe_content = _authoritative_cancellation_correction("failed")
+                                    output_chunks = [safe_content]
+                                elif (
+                                    cancellation_status_this_turn == "rejected"
+                                    and _claims_order_cancelled(
+                                        combined_output,
+                                        verified_existing_orders=verified_existing_orders_this_turn,
+                                    )
+                                ):
+                                    safe_content = _authoritative_cancellation_correction("rejected")
+                                    output_chunks = [safe_content]
+                                elif (
+                                    cancellation_status_this_turn == "none"
+                                    and _claims_order_cancelled(
+                                        combined_output,
+                                        verified_existing_orders=verified_existing_orders_this_turn,
+                                    )
+                                ):
+                                    safe_content = _authoritative_cancellation_correction("none")
+                                    output_chunks = [safe_content]
+                                elif (
+                                    cancellation_status_this_turn == "cancelled"
+                                    and (
+                                        verified_cancelled_order_id is None
+                                        or verified_cancelled_order_status != "CANCELLED"
+                                    )
+                                ):
+                                    safe_content = _authoritative_cancellation_correction("unknown")
+                                    output_chunks = [safe_content]
+                                for chunk in output_chunks:
                                     yield AgentEvent(
                                         event="assistant_delta",
-                                        data={"content": redact_sensitive_text(chunk)},
+                                        data={"content": chunk},
                                     )
                                 final_text = safe_content
                                 working_messages.append({"role": "assistant", "content": final_text})
@@ -453,9 +917,172 @@ class AgentOrchestrator:
                                     )
                                     continue
 
-                                # Deterministic confirmation gate for place_order.
+                                # Deterministic confirmation gate for place_order and cancel_order,
+                                # plus G3 same-turn & cross-turn duplicate/uncertain/conflicting guards.
                                 effective_args = dict(tc.arguments)
+                                action_sig: str | None = None
+                                action_target_id: str | None = None
+                                expected_place_total: int | None = None
+                                expected_place_restaurant_id: str | None = None
+                                target_cancel_order_id: str | None = None
+                                pending_cancel_event_data: dict[str, Any] | None = None
+
+                                if tc.name in _MUTATING_TOOLS:
+                                    provisional_sig = _canonical_mutating_signature(tc.name, tc.arguments)
+                                    if tc.name == "add_to_cart":
+                                        action_target_id = str(tc.arguments.get("dish_id", "")).strip() or None
+                                    elif tc.name == "cancel_order":
+                                        action_target_id = str(tc.arguments.get("order_id", "")).strip() or None
+
+                                    # Check duplicate identical mutation within this turn (for place_order,
+                                    # also re-checked after injecting server-held confirmation_id).
+                                    if tc.name != "place_order" and seen_mutating_actions.get(provisional_sig) in {
+                                        "completed",
+                                        "outcome_unknown",
+                                    }:
+                                        err_msg = (
+                                            f"Duplicate '{tc.name}' call blocked: this exact mutating "
+                                            "action already ran (or has an uncertain outcome) in this turn."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "Duplicate mutating call was rejected before "
+                                                    "execution and did not run."
+                                                ),
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
+
+                                    # G3 cross-turn protection: block unresolved uncertain mutations
+                                    # until reconciled through read-only state inspection.
+                                    if tc.name != "place_order":
+                                        unresolved = conversation.find_uncertain_mutation(
+                                            user_id=user_id,
+                                            tool_name=tc.name,
+                                            target_id=action_target_id,
+                                            action_sig=provisional_sig,
+                                        )
+                                        if unresolved is not None:
+                                            if (
+                                                tc.name == "cancel_order"
+                                                and cancellation_status_this_turn == "none"
+                                            ):
+                                                cancellation_status_this_turn = "rejected"
+                                            reconcile_tool = (
+                                                f"track_order('{action_target_id}')"
+                                                if tc.name == "cancel_order" and action_target_id
+                                                else "view_cart"
+                                            )
+                                            err_msg = (
+                                                f"Action '{tc.name}' blocked: a previous attempt in "
+                                                f"turn {unresolved.turn_index} has an uncertain execution "
+                                                f"outcome. Call {reconcile_tool} first to inspect the "
+                                                "current state before retrying."
+                                            )
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": err_msg,
+                                                    "detail": (
+                                                        "Cross-turn uncertain mutation guard rejected "
+                                                        "this call before execution."
+                                                    ),
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+                                    action_sig = provisional_sig
+
                                 if tc.name == "place_order":
+                                    # G3 cross-turn protection for uncertain order placement.
+                                    unresolved_place = conversation.find_uncertain_mutation(
+                                        user_id=user_id,
+                                        tool_name="place_order",
+                                        target_id=explicit_confirmation_ref.strip()
+                                        if isinstance(explicit_confirmation_ref, str)
+                                        and explicit_confirmation_ref.strip()
+                                        else None,
+                                    )
+                                    if unresolved_place is not None:
+                                        placement_status_this_turn = "unknown"
+                                        err_msg = (
+                                            "Order placement blocked: a previous 'place_order' attempt "
+                                            f"in turn {unresolved_place.turn_index} has an uncertain "
+                                            "execution outcome. Check your Order History and call "
+                                            "view_cart before attempting a new order; do not retry blindly."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "Cross-turn uncertain mutation guard rejected "
+                                                    "this call before execution."
+                                                ),
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
+
+                                    if placement_status_this_turn in {"placed", "unknown"}:
+                                        err_msg = (
+                                            "Conflicting or duplicate order placement blocked: "
+                                            "an order placement already ran (or has an uncertain outcome) "
+                                            "in this turn."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "Call was rejected before execution "
+                                                    "and did not run."
+                                                ),
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
+
                                     pending, gate_error = _check_place_order_confirmation(
                                         conversation=conversation,
                                         current_turn_index=current_turn,
@@ -463,6 +1090,8 @@ class AgentOrchestrator:
                                         now=self._clock(),
                                     )
                                     if gate_error is not None or pending is None:
+                                        if placement_status_this_turn == "none":
+                                            placement_status_this_turn = "rejected"
                                         err_msg = redact_sensitive_text(
                                             gate_error or "Order confirmation required."
                                         )
@@ -497,6 +1126,8 @@ class AgentOrchestrator:
                                             available_tools=available_tools,
                                         )
                                     except MCPValidationError as exc:
+                                        if placement_status_this_turn == "none":
+                                            placement_status_this_turn = "rejected"
                                         raw_err = str(exc)
                                         if pending.confirmation_id:
                                             raw_err = raw_err.replace(
@@ -525,7 +1156,437 @@ class AgentOrchestrator:
                                             },
                                         )
                                         continue
+
+                                    action_target_id = pending.confirmation_ref
+                                    action_sig = f"place_order:ref:{pending.confirmation_ref}"
+                                    expected_place_total = pending.total
+                                    expected_place_restaurant_id = pending.restaurant_id
+                                    if seen_mutating_actions.get(action_sig) in {
+                                        "completed",
+                                        "outcome_unknown",
+                                    }:
+                                        err_msg = (
+                                            "Duplicate 'place_order' call blocked: this confirmation "
+                                            "was already attempted in this turn."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
                                     safe_args = {"confirmation_ref": pending.confirmation_ref}
+
+                                elif tc.name == "cancel_order":
+                                    requested_order_id = str(tc.arguments.get("order_id", "")).strip()
+                                    raw_reason = tc.arguments.get("reason")
+                                    requested_reason = (
+                                        raw_reason.strip()
+                                        if isinstance(raw_reason, str) and raw_reason.strip()
+                                        else None
+                                    )
+                                    target_cancel_order_id = requested_order_id
+
+                                    if not requested_order_id:
+                                        err_msg = "order_id is required to cancel an order."
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
+
+                                    # G3: Reject conflicting terminal actions on the same order in one turn.
+                                    if (
+                                        requested_order_id in placed_order_ids_this_turn
+                                        or requested_order_id in cancelled_order_ids_this_turn
+                                        or requested_order_id in unknown_cancel_order_ids_this_turn
+                                    ):
+                                        err_msg = (
+                                            f"Conflicting action blocked: order '{requested_order_id}' "
+                                            "cannot be cancelled after being placed or targeted for "
+                                            "cancellation in the same turn."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
+
+                                    if explicit_cancellation_ref is not None:
+                                        # G2: Atomically validate and consume the server-issued reference.
+                                        pending_cancel, cancel_gate_error = (
+                                            conversation.claim_pending_cancellation(
+                                                user_id=user_id,
+                                                order_id=requested_order_id,
+                                                confirmation_ref=explicit_cancellation_ref,
+                                                current_turn_index=current_turn,
+                                                now=self._clock(),
+                                            )
+                                        )
+                                        if cancel_gate_error is not None or pending_cancel is None:
+                                            err_msg = redact_sensitive_text(
+                                                cancel_gate_error
+                                                or "Cancellation confirmation required."
+                                            )
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": err_msg,
+                                                    "detail": (
+                                                        "Call was rejected before execution "
+                                                        "and did not run."
+                                                    ),
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+
+                                        # Re-verify ownership and live order state immediately before cancelling.
+                                        try:
+                                            live_order_res = await mcp_session.call_tool(
+                                                "track_order", {"order_id": pending_cancel.order_id}
+                                            )
+                                        except MCPAuthenticationError:
+                                            raise
+                                        except (MCPTimeoutError, MCPClientError) as exc:
+                                            err_msg = redact_sensitive_text(str(exc))
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": (
+                                                        "Could not verify the current order status "
+                                                        "before cancelling. Cancellation was not executed."
+                                                    ),
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+
+                                        if live_order_res.is_error:
+                                            err_msg = redact_sensitive_text(str(live_order_res.data))
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "executed_error",
+                                                    "error": err_msg,
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "executed_error",
+                                                },
+                                            )
+                                            continue
+
+                                        verified_tracked = _validate_verified_tracked_order(
+                                            live_order_res.data,
+                                            expected_order_id=pending_cancel.order_id,
+                                        )
+                                        if verified_tracked is None:
+                                            err_msg = (
+                                                "Order status could not be verified. "
+                                                "Cancellation was not executed."
+                                            )
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": err_msg,
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+
+                                        _, live_status = verified_tracked
+                                        if live_status not in _CANCELLABLE_ORDER_STATUSES:
+                                            err_msg = (
+                                                f"Order '{pending_cancel.order_id}' can no longer "
+                                                f"be cancelled because its status is '{live_status}'."
+                                            )
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": err_msg,
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+                                        if live_status != pending_cancel.order_status:
+                                            err_msg = (
+                                                f"Order '{pending_cancel.order_id}' changed status "
+                                                f"from '{pending_cancel.order_status}' to '{live_status}'. "
+                                                "Please request cancellation again to confirm the updated state."
+                                            )
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": err_msg,
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+
+                                        effective_args = {"order_id": pending_cancel.order_id}
+                                        if pending_cancel.reason is not None:
+                                            effective_args["reason"] = pending_cancel.reason
+                                        action_sig = _canonical_mutating_signature(
+                                            tc.name, effective_args
+                                        )
+                                        safe_args = {
+                                            "order_id": pending_cancel.order_id,
+                                            "confirmation_ref": "[HELD_BY_SERVER]",
+                                        }
+                                        if pending_cancel.reason is not None:
+                                            safe_args["reason"] = pending_cancel.reason
+                                    else:
+                                        # G2: No explicit cancellation confirmation yet — verify order
+                                        # ownership & cancellability via track_order, then mint a
+                                        # short-lived server-controlled confirmation reference.
+                                        try:
+                                            live_order_res = await mcp_session.call_tool(
+                                                "track_order", {"order_id": requested_order_id}
+                                            )
+                                        except MCPAuthenticationError:
+                                            raise
+                                        except (MCPTimeoutError, MCPClientError) as exc:
+                                            err_msg = redact_sensitive_text(str(exc))
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": (
+                                                        "Could not inspect the order before "
+                                                        "creating a cancellation confirmation."
+                                                    ),
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+
+                                        if live_order_res.is_error:
+                                            err_msg = redact_sensitive_text(str(live_order_res.data))
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "executed_error",
+                                                    "error": err_msg,
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "executed_error",
+                                                },
+                                            )
+                                            continue
+
+                                        verified_tracked = _validate_verified_tracked_order(
+                                            live_order_res.data,
+                                            expected_order_id=requested_order_id,
+                                        )
+                                        if verified_tracked is None:
+                                            err_msg = (
+                                                "Order status could not be verified before "
+                                                "creating a cancellation confirmation."
+                                            )
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": err_msg,
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+
+                                        verified_order_id, live_status = verified_tracked
+                                        if live_status not in _CANCELLABLE_ORDER_STATUSES:
+                                            err_msg = (
+                                                f"Order '{verified_order_id}' cannot be cancelled "
+                                                f"in status '{live_status}'."
+                                            )
+                                            _record_tool_error(
+                                                tc,
+                                                {
+                                                    "outcome": "rejected_before_execution",
+                                                    "error": err_msg,
+                                                },
+                                            )
+                                            yield AgentEvent(
+                                                event="tool_error",
+                                                data={
+                                                    "tool_call_id": tc.id,
+                                                    "tool_name": tc.name,
+                                                    "message": err_msg,
+                                                    "outcome": "rejected_before_execution",
+                                                },
+                                            )
+                                            continue
+
+                                        verified_total = int(live_order_res.data.get("total", 0))
+                                        verified_restaurant_id = str(
+                                            live_order_res.data.get("restaurant_id", "")
+                                        )
+                                        expires_at = self._clock() + timedelta(
+                                            seconds=self._cancellation_ttl_seconds
+                                        )
+                                        cancel_ref = generate_cancellation_confirmation_ref()
+                                        pending_cancel = PendingCancellation(
+                                            confirmation_ref=cancel_ref,
+                                            user_id=user_id,
+                                            order_id=verified_order_id,
+                                            order_status=live_status,
+                                            order_total=verified_total,
+                                            restaurant_id=verified_restaurant_id,
+                                            reason=requested_reason,
+                                            expires_at=expires_at,
+                                            created_turn_index=current_turn,
+                                        )
+                                        conversation.set_pending_cancellation(pending_cancel)
+                                        if action_sig is not None:
+                                            seen_mutating_actions[action_sig] = "completed"
+                                        pending_cancel_event_data = {
+                                            "confirmation_ref": cancel_ref,
+                                            "order_id": verified_order_id,
+                                            "restaurant_id": verified_restaurant_id,
+                                            "order_status": live_status,
+                                            "order_total": verified_total,
+                                            "reason": requested_reason,
+                                            "expires_at": expires_at.isoformat(),
+                                        }
+                                        err_msg = (
+                                            f"Cancellation of order '{verified_order_id}' "
+                                            f"(status {live_status}, total ₹{verified_total}) "
+                                            "requires explicit user confirmation. Ask the user to "
+                                            "confirm using the cancellation confirmation button."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "Call was rejected before execution "
+                                                    "and did not run."
+                                                ),
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="cancellation_confirmation",
+                                            data=pending_cancel_event_data,
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
 
                                 yield AgentEvent(
                                     event="tool_call_started",
@@ -543,6 +1604,27 @@ class AgentOrchestrator:
                                 except MCPAuthenticationError:
                                     raise
                                 except (MCPTimeoutError, MCPClientError) as exc:
+                                    if action_sig is not None:
+                                        seen_mutating_actions[action_sig] = "outcome_unknown"
+                                    if tc.name in _MUTATING_TOOLS and action_sig is not None:
+                                        conversation.record_uncertain_mutation(
+                                            UncertainMutationRecord(
+                                                action_sig=action_sig,
+                                                tool_name=tc.name,
+                                                user_id=user_id,
+                                                target_id=action_target_id,
+                                                turn_index=current_turn,
+                                                recorded_at=self._clock(),
+                                            )
+                                        )
+                                    if tc.name == "place_order":
+                                        placement_status_this_turn = "unknown"
+                                    elif tc.name == "cancel_order":
+                                        cancellation_status_this_turn = "unknown"
+                                        if target_cancel_order_id:
+                                            unknown_cancel_order_ids_this_turn.add(
+                                                target_cancel_order_id
+                                            )
                                     err_msg = redact_sensitive_text(str(exc))
                                     _record_tool_error(
                                         tc,
@@ -571,37 +1653,238 @@ class AgentOrchestrator:
                                     continue
 
                                 if result.is_error:
+                                    if action_sig is not None:
+                                        seen_mutating_actions[action_sig] = "executed_error"
                                     err_msg = redact_sensitive_text(str(result.data))
-                                    # M6: Clear stale pending confirmation on terminal place_order errors,
-                                    # while preserving valid high-value confirmations awaiting browser approval.
-                                    if tc.name == "place_order" and _should_clear_pending_on_place_order_error(
-                                        err_msg
-                                    ):
-                                        conversation.pending_confirmation = None
+                                    # G8: Clear pending confirmation ONLY on trusted structured
+                                    # terminal error codes — never inspect untrusted text substrings.
+                                    if tc.name == "place_order":
+                                        if placement_status_this_turn not in {"placed", "unknown"}:
+                                            placement_status_this_turn = "failed"
+                                        if _should_clear_pending_on_place_order_error(
+                                            result.error_code
+                                        ):
+                                            conversation.pending_confirmation = None
+                                    elif tc.name == "cancel_order":
+                                        if cancellation_status_this_turn not in {"cancelled", "unknown"}:
+                                            cancellation_status_this_turn = "failed"
                                     _record_tool_error(
                                         tc,
                                         {
                                             "outcome": "executed_error",
                                             "error": err_msg,
+                                            **(
+                                                {"error_code": result.error_code}
+                                                if result.error_code is not None
+                                                else {}
+                                            ),
                                         },
                                     )
+                                    error_event_payload: dict[str, Any] = {
+                                        "tool_call_id": tc.id,
+                                        "tool_name": tc.name,
+                                        "message": err_msg,
+                                        "outcome": "executed_error",
+                                    }
+                                    if result.error_code is not None:
+                                        error_event_payload["error_code"] = result.error_code
                                     yield AgentEvent(
                                         event="tool_error",
-                                        data={
-                                            "tool_call_id": tc.id,
-                                            "tool_name": tc.name,
-                                            "message": err_msg,
-                                            "outcome": "executed_error",
-                                        },
+                                        data=error_event_payload,
                                     )
                                     continue
 
-                                # Update server-owned pending confirmation state from authoritative MCP outputs.
+                                if action_sig is not None:
+                                    seen_mutating_actions[action_sig] = "completed"
+
+                                # Update server-owned pending confirmation, G3 reconciliation,
+                                # and authoritative G4 state.
                                 preview_event_data: dict[str, Any] | None = None
-                                if tc.name == "add_to_cart":
+                                if tc.name == "view_cart" and isinstance(result.data, dict):
+                                    # Successful read-only cart inspection reconciles prior-turn
+                                    # uncertain add_to_cart / preview_order / place_order flags
+                                    # (place_order confirmation_ref itself stays permanently blocked).
+                                    conversation.reconcile_uncertain_mutations(
+                                        user_id=user_id,
+                                        tool_name="add_to_cart",
+                                        current_turn_index=current_turn,
+                                    )
+                                    conversation.reconcile_uncertain_mutations(
+                                        user_id=user_id,
+                                        tool_name="preview_order",
+                                        current_turn_index=current_turn,
+                                    )
+                                    conversation.reconcile_uncertain_mutations(
+                                        user_id=user_id,
+                                        tool_name="place_order",
+                                        current_turn_index=current_turn,
+                                    )
+                                elif tc.name == "track_order":
+                                    verified_tracked = _validate_verified_tracked_order(
+                                        result.data,
+                                        expected_order_id=effective_args.get("order_id"),
+                                    )
+                                    if verified_tracked is None:
+                                        err_msg = (
+                                            "Order status could not be verified from the "
+                                            "tracking response."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "executed_error",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "The tracking response was incomplete or did "
+                                                    "not match the requested order."
+                                                ),
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "executed_error",
+                                            },
+                                        )
+                                        continue
+                                    tracked_id, tracked_status = verified_tracked
+                                    verified_existing_orders_this_turn[tracked_id] = tracked_status
+                                    conversation.record_seen_order_id(tracked_id)
+                                    conversation.reconcile_uncertain_mutations(
+                                        user_id=user_id,
+                                        tool_name="cancel_order",
+                                        target_id=tracked_id,
+                                        current_turn_index=current_turn,
+                                    )
+                                elif tc.name == "add_to_cart":
                                     conversation.pending_confirmation = None
                                 elif tc.name == "place_order":
                                     conversation.pending_confirmation = None
+                                    stale_ids = (
+                                        conversation.get_seen_order_ids()
+                                        | set(verified_existing_orders_this_turn.keys())
+                                        | placed_order_ids_this_turn
+                                    )
+                                    verified = _validate_verified_placed_order(
+                                        result.data,
+                                        expected_total=expected_place_total,
+                                        expected_restaurant_id=expected_place_restaurant_id,
+                                        stale_order_ids=stale_ids,
+                                    )
+                                    if verified is not None:
+                                        v_id, v_status, v_total = verified
+                                        placement_status_this_turn = "placed"
+                                        verified_placed_order_id = v_id
+                                        verified_placed_order_status = v_status
+                                        verified_placed_order_total = v_total
+                                        placed_order_ids_this_turn.add(v_id)
+                                        conversation.record_seen_order_id(v_id)
+                                    else:
+                                        placement_status_this_turn = "unknown"
+                                        if action_sig is not None:
+                                            seen_mutating_actions[action_sig] = "outcome_unknown"
+                                            conversation.record_uncertain_mutation(
+                                                UncertainMutationRecord(
+                                                    action_sig=action_sig,
+                                                    tool_name="place_order",
+                                                    user_id=user_id,
+                                                    target_id=action_target_id,
+                                                    turn_index=current_turn,
+                                                    recorded_at=self._clock(),
+                                                )
+                                            )
+                                        err_msg = (
+                                            "Order placement response could not be verified "
+                                            "(incomplete or inconsistent order details). "
+                                            "Please check your Order History before retrying."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "outcome_unknown",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "The execution outcome is uncertain because "
+                                                    "the backend response failed validation. Do "
+                                                    "not automatically retry place_order."
+                                                ),
+                                            },
+                                            has_uncertain_outcome=True,
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "outcome_unknown",
+                                            },
+                                        )
+                                        continue
+                                elif tc.name == "cancel_order":
+                                    verified_cancelled = _validate_verified_tracked_order(
+                                        result.data,
+                                        expected_order_id=target_cancel_order_id,
+                                    )
+                                    if (
+                                        verified_cancelled is None
+                                        or verified_cancelled[1] != "CANCELLED"
+                                    ):
+                                        cancellation_status_this_turn = "unknown"
+                                        if action_sig is not None:
+                                            seen_mutating_actions[action_sig] = "outcome_unknown"
+                                            conversation.record_uncertain_mutation(
+                                                UncertainMutationRecord(
+                                                    action_sig=action_sig,
+                                                    tool_name="cancel_order",
+                                                    user_id=user_id,
+                                                    target_id=action_target_id,
+                                                    turn_index=current_turn,
+                                                    recorded_at=self._clock(),
+                                                )
+                                            )
+                                        if target_cancel_order_id:
+                                            unknown_cancel_order_ids_this_turn.add(
+                                                target_cancel_order_id
+                                            )
+                                        err_msg = (
+                                            "Cancellation response could not be verified "
+                                            "(incomplete or inconsistent order details). "
+                                            "Please check your Order History before retrying."
+                                        )
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "outcome_unknown",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "The execution outcome is uncertain because "
+                                                    "the backend response failed validation. Do "
+                                                    "not automatically retry cancel_order."
+                                                ),
+                                            },
+                                            has_uncertain_outcome=True,
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "outcome_unknown",
+                                            },
+                                        )
+                                        continue
+                                    cancelled_id, cancelled_status = verified_cancelled
+                                    cancellation_status_this_turn = "cancelled"
+                                    verified_cancelled_order_id = cancelled_id
+                                    verified_cancelled_order_status = cancelled_status
+                                    cancelled_order_ids_this_turn.add(cancelled_id)
+                                    verified_existing_orders_this_turn[cancelled_id] = cancelled_status
+                                    conversation.record_seen_order_id(cancelled_id)
                                 elif tc.name == "preview_order" and isinstance(result.data, dict):
                                     raw_cid = result.data.get("confirmation_id")
                                     raw_ref = result.data.get("confirmation_ref")
@@ -647,13 +1930,14 @@ class AgentOrchestrator:
                                 working_messages.append(
                                     {
                                         "role": "tool",
+                                        "tool_call_id": tc.id,
                                         "tool_name": tc.name,
                                         "content": wrap_untrusted_tool_result(tc.name, safe_result),
                                     }
                                 )
                                 tool_progress_made = True
                                 in_flight_resolved += 1
-                                conversation.messages = (
+                                conversation.messages = self._prune_messages(
                                     list(working_messages)
                                     if in_flight_resolved >= len(in_flight_batch)
                                     else _snapshot_balanced_messages()
@@ -677,11 +1961,11 @@ class AgentOrchestrator:
                             in_flight_batch = []
                             in_flight_resolved = 0
                             if tool_progress_made:
-                                conversation.messages = list(working_messages)
+                                conversation.messages = self._prune_messages(working_messages)
                                 self._store.touch(conversation)
 
                     if completed_ok:
-                        conversation.messages = working_messages
+                        conversation.messages = self._prune_messages(working_messages)
                         self._store.touch(conversation)
                         yield AgentEvent(
                             event="final_response",

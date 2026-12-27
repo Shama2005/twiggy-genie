@@ -14,6 +14,7 @@ const KNOWN_AGENT_EVENTS: ReadonlySet<string> = new Set<AgentEventType>([
   "tool_call_completed",
   "tool_error",
   "order_preview",
+  "cancellation_confirmation",
   "final_response",
   "error",
   "done",
@@ -249,6 +250,24 @@ export function parseAgentSSEFrame(
             reason: "invalid_payload",
             event_name: eventName,
             message: "Order preview event was incomplete.",
+          },
+        };
+      }
+      break;
+    case "cancellation_confirmation":
+      if (
+        typeof parsed.confirmation_ref !== "string" ||
+        typeof parsed.order_id !== "string" ||
+        typeof parsed.order_status !== "string" ||
+        typeof parsed.order_total !== "number" ||
+        typeof parsed.expires_at !== "string"
+      ) {
+        return {
+          ok: false,
+          error: {
+            reason: "invalid_payload",
+            event_name: eventName,
+            message: "Cancellation confirmation event was incomplete.",
           },
         };
       }

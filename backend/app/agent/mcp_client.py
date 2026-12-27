@@ -59,6 +59,31 @@ class MCPValidationError(ValueError):
     """Raised when a tool name or its arguments fail client-side schema validation."""
 
 
+# Allowlist of trusted structured error codes emitted by Twiggy MCP domain handlers.
+KNOWN_DOMAIN_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "MCP_AUTH_ERROR",
+        "CART_RESOURCE_NOT_FOUND",
+        "CART_CONFLICT",
+        "CART_VALIDATION_ERROR",
+        "ORDER_NOT_FOUND",
+        "ORDER_CONFLICT",
+        "ORDER_SERVICE_ERROR",
+        "USER_NOT_FOUND",
+        "CONFIRMATION_NOT_FOUND",
+        "CONFIRMATION_ALREADY_USED",
+        "CONFIRMATION_EXPIRED",
+        "HIGH_VALUE_APPROVAL_REQUIRED",
+        "CART_CHANGED",
+        "ORDER_DETAILS_CHANGED",
+        "ORDER_VALIDATION_FAILED",
+        "ORDER_CONFLICT_CONCURRENT",
+        "ORDER_NOT_CANCELLABLE",
+        "INVALID_ARGUMENT",
+    }
+)
+
+
 @dataclass(frozen=True)
 class MCPToolResult:
     """Normalized result returned by a single MCP `tools/call` invocation."""
@@ -66,6 +91,7 @@ class MCPToolResult:
     tool_name: str
     is_error: bool
     data: Any
+    error_code: str | None = None
 
 
 class MCPToolSession(Protocol):
@@ -102,20 +128,49 @@ def _extract_mcp_result_payload(tool_name: str, result: Any) -> MCPToolResult:
     is_error = bool(getattr(result, "isError", False))
     if is_error:
         blocks = getattr(result, "content", None) or []
+        text_blocks: list[str] = []
         parts: list[str] = []
+        saw_non_text = False
         for block in blocks:
             raw_text = getattr(block, "text", None)
             if isinstance(raw_text, str):
                 stripped = raw_text.strip()
                 if stripped:
+                    text_blocks.append(stripped)
                     parts.append(stripped)
             elif block is not None:
+                saw_non_text = True
                 parts.append(f"[non-text content block: {_describe_non_text_block(block)}]")
+
+        if len(text_blocks) == 1 and not saw_non_text:
+            candidate_err = text_blocks[0]
+            fastmcp_prefix = f"Error executing tool {tool_name}: "
+            if candidate_err.startswith(fastmcp_prefix):
+                candidate_err = candidate_err[len(fastmcp_prefix) :]
+            try:
+                loaded_err = json.loads(candidate_err)
+            except json.JSONDecodeError:
+                loaded_err = None
+            if (
+                isinstance(loaded_err, dict)
+                and set(loaded_err.keys()) == {"error_code", "message"}
+                and isinstance(loaded_err.get("error_code"), str)
+                and loaded_err["error_code"] in KNOWN_DOMAIN_ERROR_CODES
+                and isinstance(loaded_err.get("message"), str)
+            ):
+                return MCPToolResult(
+                    tool_name=tool_name,
+                    is_error=True,
+                    data=loaded_err["message"] or "The tool returned an error.",
+                    error_code=loaded_err["error_code"],
+                )
+
         message = " ".join(parts).strip()
         return MCPToolResult(
             tool_name=tool_name,
             is_error=True,
             data=message or "The tool returned an error.",
+            error_code=None,
         )
 
     structured = getattr(result, "structuredContent", None)

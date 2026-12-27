@@ -14,6 +14,7 @@ AgentEventType = Literal[
     "tool_call_completed",
     "tool_error",
     "order_preview",
+    "cancellation_confirmation",
     "final_response",
     "error",
     "done",
@@ -21,6 +22,7 @@ AgentEventType = Literal[
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bcnf_[A-Za-z0-9_-]{8,}"), "[REDACTED_CONFIRMATION_TOKEN]"),
+    (re.compile(r"\bcxl_[A-Za-z0-9_-]{8,}"), "[REDACTED_CANCELLATION_TOKEN]"),
     (re.compile(r"\bhvc_[A-Za-z0-9_-]{8,}"), "[REDACTED_CHALLENGE]"),
     (re.compile(r"(#challenge=)[A-Za-z0-9_-]+"), r"\1[REDACTED_CHALLENGE]"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._-]+"), r"\1[REDACTED_TOKEN]"),

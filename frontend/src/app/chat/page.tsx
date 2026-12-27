@@ -23,6 +23,7 @@ import {
 } from "@/lib/toolTrace";
 import type {
   AgentSSEEvent,
+  CancellationConfirmationEventData,
   ChatMessage,
   StreamStatus,
   ToolTraceEntry,
@@ -47,6 +48,9 @@ function ChatWorkspace() {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [supersededPreviewIds, setSupersededPreviewIds] = useState<Set<string>>(() => new Set());
+  const [consumedCancellationIds, setConsumedCancellationIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [toolTrace, setToolTrace] = useState<ToolTraceEntry[]>([]);
   const [streamWarnings, setStreamWarnings] = useState<string[]>([]);
   const [input, setInput] = useState("");
@@ -113,6 +117,7 @@ function ChatWorkspace() {
     setConversationId(null);
     setMessages([]);
     setSupersededPreviewIds(new Set());
+    setConsumedCancellationIds(new Set());
     toolTraceRef.current = [];
     setToolTrace([]);
     setStreamWarnings([]);
@@ -122,7 +127,10 @@ function ChatWorkspace() {
   }, []);
 
   const sendMessage = useCallback(
-    async (rawText?: string) => {
+    async (
+      rawText?: string,
+      options?: { explicitCancellationRef?: string | null },
+    ) => {
       const text = (rawText ?? input).trim();
       if (!text || isSubmittingRef.current) {
         return;
@@ -233,6 +241,19 @@ function ChatWorkspace() {
             }));
             break;
           }
+          case "cancellation_confirmation": {
+            patchAssistant((msg) => ({
+              ...msg,
+              cancellation_confirmation: {
+                ...sseEvent.data,
+                reason:
+                  typeof sseEvent.data.reason === "string"
+                    ? redactSensitiveString(sseEvent.data.reason)
+                    : sseEvent.data.reason ?? null,
+              },
+            }));
+            break;
+          }
           case "final_response": {
             sawFinalResponse = true;
             activeTurnIndexRef.current = sseEvent.data.turn_index;
@@ -296,6 +317,13 @@ function ChatWorkspace() {
           payload: {
             message: text,
             conversation_id: requestConversationId,
+            ...(options?.explicitCancellationRef
+              ? {
+                  explicit_cancellation: {
+                    confirmation_ref: options.explicitCancellationRef,
+                  },
+                }
+              : {}),
           },
           signal: controller.signal,
           onEvent: handleEvent,
@@ -400,6 +428,23 @@ function ChatWorkspace() {
     ],
   );
 
+  const handleConfirmCancellation = useCallback(
+    (messageId: string, confirmation: CancellationConfirmationEventData) => {
+      if (isSubmittingRef.current) {
+        return;
+      }
+      setConsumedCancellationIds((prev) => {
+        const next = new Set(prev);
+        next.add(messageId);
+        return next;
+      });
+      void sendMessage(`Confirm cancelling order ${confirmation.order_id}.`, {
+        explicitCancellationRef: confirmation.confirmation_ref,
+      });
+    },
+    [sendMessage],
+  );
+
   const latestPreviewMessageId = (() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       if (messages[i]?.order_preview) {
@@ -459,6 +504,8 @@ function ChatWorkspace() {
               isStreaming={streamStatus !== "idle"}
               latestPreviewMessageId={latestPreviewMessageId}
               supersededPreviewIds={supersededPreviewIds}
+              consumedCancellationIds={consumedCancellationIds}
+              onConfirmCancellation={handleConfirmCancellation}
               onSuggestionClick={(prompt) => {
                 if (streamStatus === "idle") {
                   void sendMessage(prompt);

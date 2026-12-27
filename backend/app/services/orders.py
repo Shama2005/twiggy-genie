@@ -45,13 +45,23 @@ NEXT_SIMULATOR_STATUS: dict[str, str] = {
 class OrderServiceError(Exception):
     """Base error raised by order and approval services."""
 
+    default_error_code: str = "ORDER_SERVICE_ERROR"
+
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code: str = error_code or self.default_error_code
+
 
 class OrderNotFoundError(OrderServiceError):
     """Raised when an order or confirmation does not exist (or belongs to another user)."""
 
+    default_error_code = "ORDER_NOT_FOUND"
+
 
 class OrderConflictError(OrderServiceError):
     """Raised when business rules, expiry, approval, fingerprint, or races block an action."""
+
+    default_error_code = "ORDER_CONFLICT"
 
 
 def _sort_order_relations(order: Order) -> Order:
@@ -70,7 +80,7 @@ def _reload_order(db: Session, order_id: str, user_id: str) -> Order:
     )
     order = db.scalars(stmt).first()
     if order is None:
-        raise OrderNotFoundError("Order not found.")
+        raise OrderNotFoundError("Order not found.", error_code="ORDER_NOT_FOUND")
     return _sort_order_relations(order)
 
 
@@ -92,7 +102,7 @@ def create_order_preview(
             user = db.get(User, user_id)
             profile = db.get(Profile, user_id)
             if user is None or profile is None:
-                raise OrderNotFoundError("User account not found.")
+                raise OrderNotFoundError("User account not found.", error_code="USER_NOT_FOUND")
 
             active_cart = db.scalars(
                 select(Cart).where(Cart.user_id == user_id, Cart.status == "ACTIVE")
@@ -203,7 +213,10 @@ def create_order_preview(
             raise
         except IntegrityError as exc:
             db.rollback()
-            raise OrderConflictError("Could not create confirmation; please try again.") from exc
+            raise OrderConflictError(
+                "Could not create confirmation; please try again.",
+                error_code="ORDER_CONFLICT_CONCURRENT",
+            ) from exc
         except OperationalError as exc:
             db.rollback()
             if not is_retryable_db_error(db, exc) or attempt == MAX_TX_RETRIES - 1:
@@ -213,7 +226,10 @@ def create_order_preview(
             db.rollback()
             raise
 
-    raise OrderConflictError("Could not create order preview due to concurrent updates.")
+    raise OrderConflictError(
+        "Could not create order preview due to concurrent updates.",
+        error_code="ORDER_CONFLICT_CONCURRENT",
+    )
 
 
 def place_order(
@@ -240,15 +256,25 @@ def place_order(
                 conf_stmt = conf_stmt.with_for_update()
             conf = db.scalars(conf_stmt).first()
             if conf is None:
-                raise OrderNotFoundError("Order confirmation not found.")
+                raise OrderNotFoundError(
+                    "Order confirmation not found.",
+                    error_code="CONFIRMATION_NOT_FOUND",
+                )
 
             if conf.consumed_at is not None or conf.order_id is not None:
-                raise OrderConflictError("Order confirmation has already been used.")
+                raise OrderConflictError(
+                    "Order confirmation has already been used.",
+                    error_code="CONFIRMATION_ALREADY_USED",
+                )
             if conf.expires_at <= now_utc:
-                raise OrderConflictError("Order confirmation has expired; please preview again.")
+                raise OrderConflictError(
+                    "Order confirmation has expired; please preview again.",
+                    error_code="CONFIRMATION_EXPIRED",
+                )
             if conf.requires_extra_confirmation and conf.high_value_approved_at is None:
                 raise OrderConflictError(
-                    f"Orders above ₹{high_value_threshold_inr} require explicit browser approval before placement."
+                    f"Orders above ₹{high_value_threshold_inr} require explicit browser approval before placement.",
+                    error_code="HIGH_VALUE_APPROVAL_REQUIRED",
                 )
 
             cart_stmt = select(Cart).where(Cart.id == conf.cart_id, Cart.user_id == user_id)
@@ -256,12 +282,15 @@ def place_order(
                 cart_stmt = cart_stmt.with_for_update()
             cart = db.scalars(cart_stmt).first()
             if cart is None or cart.status != "ACTIVE" or cart.version != conf.cart_version:
-                raise OrderConflictError("Cart changed after preview; please preview again.")
+                raise OrderConflictError(
+                    "Cart changed after preview; please preview again.",
+                    error_code="CART_CHANGED",
+                )
 
             fresh_user = db.get(User, user_id)
             fresh_profile = db.get(Profile, user_id)
             if fresh_user is None or fresh_profile is None:
-                raise OrderNotFoundError("User account not found.")
+                raise OrderNotFoundError("User account not found.", error_code="USER_NOT_FOUND")
 
             loaded_cart = load_cart_with_menu(db, cart.id)
             evaluation = evaluate_live_order_state(
@@ -272,14 +301,20 @@ def place_order(
                 high_value_threshold_inr=high_value_threshold_inr,
             )
             if evaluation.validation_errors:
-                raise OrderConflictError(" ".join(evaluation.validation_errors))
+                raise OrderConflictError(
+                    " ".join(evaluation.validation_errors),
+                    error_code="ORDER_VALIDATION_FAILED",
+                )
             if (
                 evaluation.restaurant_id is None
                 or evaluation.fingerprint is None
                 or evaluation.total != conf.total_snapshot
                 or not hmac.compare_digest(evaluation.fingerprint, conf.cart_fingerprint)
             ):
-                raise OrderConflictError("Order details changed after preview; please preview again.")
+                raise OrderConflictError(
+                    "Order details changed after preview; please preview again.",
+                    error_code="ORDER_DETAILS_CHANGED",
+                )
 
             order = Order(
                 user_id=user_id,
@@ -341,7 +376,10 @@ def place_order(
                 .values(consumed_at=now_utc, order_id=order_id)
             )
             if conf_update.rowcount != 1:
-                raise OrderConflictError("Order confirmation has already been used or expired.")
+                raise OrderConflictError(
+                    "Order confirmation has already been used or expired.",
+                    error_code="CONFIRMATION_ALREADY_USED",
+                )
 
             cart_update = db.execute(
                 update(Cart)
@@ -354,7 +392,10 @@ def place_order(
                 .values(status="ORDERED", version=Cart.version + 1, updated_at=now_utc)
             )
             if cart_update.rowcount != 1:
-                raise OrderConflictError("Cart changed after preview; please preview again.")
+                raise OrderConflictError(
+                    "Cart changed after preview; please preview again.",
+                    error_code="CART_CHANGED",
+                )
 
             db.commit()
             return _reload_order(db, order_id, user_id)
@@ -365,7 +406,8 @@ def place_order(
         except IntegrityError as exc:
             db.rollback()
             raise OrderConflictError(
-                "Order could not be placed because this cart or confirmation was already used."
+                "Order could not be placed because this cart or confirmation was already used.",
+                error_code="CONFIRMATION_ALREADY_USED",
             ) from exc
         except OperationalError as exc:
             db.rollback()
@@ -376,7 +418,10 @@ def place_order(
             db.rollback()
             raise
 
-    raise OrderConflictError("Could not place order due to concurrent updates; please retry.")
+    raise OrderConflictError(
+        "Could not place order due to concurrent updates; please retry.",
+        error_code="ORDER_CONFLICT_CONCURRENT",
+    )
 
 
 def list_orders(db: Session, *, user_id: str) -> list[Order]:
@@ -400,7 +445,7 @@ def get_order(db: Session, *, user_id: str, order_id: str) -> Order:
     )
     order = db.scalars(stmt).first()
     if order is None:
-        raise OrderNotFoundError("Order not found.")
+        raise OrderNotFoundError("Order not found.", error_code="ORDER_NOT_FOUND")
     return _sort_order_relations(order)
 
 
@@ -424,11 +469,14 @@ def cancel_order(
                 stmt = stmt.with_for_update()
             order = db.scalars(stmt).first()
             if order is None:
-                raise OrderNotFoundError("Order not found.")
+                raise OrderNotFoundError("Order not found.", error_code="ORDER_NOT_FOUND")
 
             previous_status = order.status
             if previous_status not in CANCELLABLE_ORDER_STATUSES:
-                raise OrderConflictError(f"Order cannot be cancelled in status '{previous_status}'.")
+                raise OrderConflictError(
+                    f"Order cannot be cancelled in status '{previous_status}'.",
+                    error_code="ORDER_NOT_CANCELLABLE",
+                )
 
             oid = order.id
             res = db.execute(
@@ -446,7 +494,10 @@ def cancel_order(
                 )
             )
             if res.rowcount != 1:
-                raise OrderConflictError("Order status changed concurrently; cancellation blocked.")
+                raise OrderConflictError(
+                    "Order status changed concurrently; cancellation blocked.",
+                    error_code="ORDER_CONFLICT_CONCURRENT",
+                )
 
             db.add(
                 OrderStatusEvent(
@@ -466,7 +517,10 @@ def cancel_order(
             raise
         except IntegrityError as exc:
             db.rollback()
-            raise OrderConflictError("Order status changed concurrently; cancellation blocked.") from exc
+            raise OrderConflictError(
+                "Order status changed concurrently; cancellation blocked.",
+                error_code="ORDER_CONFLICT_CONCURRENT",
+            ) from exc
         except OperationalError as exc:
             db.rollback()
             if not is_retryable_db_error(db, exc) or attempt == MAX_TX_RETRIES - 1:
@@ -476,7 +530,10 @@ def cancel_order(
             db.rollback()
             raise
 
-    raise OrderConflictError("Could not cancel order due to concurrent updates; please retry.")
+    raise OrderConflictError(
+        "Could not cancel order due to concurrent updates; please retry.",
+        error_code="ORDER_CONFLICT_CONCURRENT",
+    )
 
 
 def advance_order_status(
@@ -502,7 +559,8 @@ def advance_order_status(
             next_status = NEXT_SIMULATOR_STATUS.get(previous_status)
             if next_status is None:
                 raise OrderConflictError(
-                    f"Order cannot be advanced from terminal status '{previous_status}'."
+                    f"Order cannot be advanced from terminal status '{previous_status}'.",
+                    error_code="ORDER_VALIDATION_FAILED",
                 )
 
             oid = order.id
@@ -516,7 +574,10 @@ def advance_order_status(
                 .values(status=next_status, updated_at=now_utc)
             )
             if res.rowcount != 1:
-                raise OrderConflictError("Order status changed concurrently; advance blocked.")
+                raise OrderConflictError(
+                    "Order status changed concurrently; advance blocked.",
+                    error_code="ORDER_CONFLICT_CONCURRENT",
+                )
 
             db.add(
                 OrderStatusEvent(
@@ -536,7 +597,10 @@ def advance_order_status(
             raise
         except IntegrityError as exc:
             db.rollback()
-            raise OrderConflictError("Order status changed concurrently; advance blocked.") from exc
+            raise OrderConflictError(
+                "Order status changed concurrently; advance blocked.",
+                error_code="ORDER_CONFLICT_CONCURRENT",
+            ) from exc
         except OperationalError as exc:
             db.rollback()
             if not is_retryable_db_error(db, exc) or attempt == MAX_TX_RETRIES - 1:
@@ -546,4 +610,7 @@ def advance_order_status(
             db.rollback()
             raise
 
-    raise OrderConflictError("Could not advance order due to concurrent updates; please retry.")
+    raise OrderConflictError(
+        "Could not advance order due to concurrent updates; please retry.",
+        error_code="ORDER_CONFLICT_CONCURRENT",
+    )

@@ -48,6 +48,7 @@ class AgentChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
     explicit_confirmation: ExplicitConfirmationInput | None = None
+    explicit_cancellation: ExplicitConfirmationInput | None = None
 
 
 _DEFAULT_STORE: ConversationStore | None = None
@@ -186,11 +187,20 @@ async def chat_with_genie(
             conversation_store=store,
             max_tool_rounds=settings.agent_max_tool_rounds,
             max_tool_calls_per_turn=settings.agent_max_tool_calls_per_turn,
+            cancellation_confirmation_ttl_seconds=settings.agent_cancellation_confirmation_ttl_seconds,
+            max_history_messages=settings.agent_max_history_messages,
+            max_history_chars=settings.agent_max_history_chars,
+            max_message_chars=settings.agent_max_message_chars,
             frontend_origin=settings.resolved_frontend_origin(),
         )
         explicit_ref = (
             payload.explicit_confirmation.confirmation_ref
             if payload.explicit_confirmation is not None
+            else None
+        )
+        explicit_cancel_ref = (
+            payload.explicit_cancellation.confirmation_ref
+            if payload.explicit_cancellation is not None
             else None
         )
 
@@ -202,6 +212,7 @@ async def chat_with_genie(
                     conversation=conversation,
                     user_message=payload.message,
                     explicit_confirmation_ref=explicit_ref,
+                    explicit_cancellation_ref=explicit_cancel_ref,
                     reservation=lease,
                 ):
                     yield format_sse_event(event)

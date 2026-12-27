@@ -1,15 +1,22 @@
 "use client";
 
-import { Loader2, Sparkles, User, AlertTriangle } from "lucide-react";
+import { Loader2, Sparkles, User, AlertTriangle, ShieldAlert } from "lucide-react";
 
 import { OrderPreviewCard } from "@/components/chat/OrderPreviewCard";
-import type { ChatMessage } from "@/lib/types";
+import { formatDateTime, formatINR } from "@/lib/format";
+import { formatRemainingTime, isConfirmationExpired } from "@/lib/orderApproval";
+import type { CancellationConfirmationEventData, ChatMessage } from "@/lib/types";
 
 interface ChatMessageListProps {
   messages: ChatMessage[];
   isStreaming: boolean;
   latestPreviewMessageId?: string | null;
   supersededPreviewIds?: ReadonlySet<string>;
+  consumedCancellationIds?: ReadonlySet<string>;
+  onConfirmCancellation?: (
+    messageId: string,
+    confirmation: CancellationConfirmationEventData,
+  ) => void;
   onSuggestionClick?: (prompt: string) => void;
 }
 
@@ -24,6 +31,8 @@ export function ChatMessageList({
   isStreaming,
   latestPreviewMessageId = null,
   supersededPreviewIds,
+  consumedCancellationIds,
+  onConfirmCancellation,
   onSuggestionClick,
 }: ChatMessageListProps) {
   if (messages.length === 0) {
@@ -131,6 +140,72 @@ export function ChatMessageList({
                     (latestPreviewMessageId !== null && msg.id !== latestPreviewMessageId)
                   }
                 />
+              ) : null}
+
+              {msg.cancellation_confirmation ? (
+                (() => {
+                  const cc = msg.cancellation_confirmation;
+                  const expired = isConfirmationExpired(cc.expires_at, Date.now());
+                  const remaining = formatRemainingTime(cc.expires_at, Date.now());
+                  const consumed = Boolean(consumedCancellationIds?.has(msg.id));
+                  const disabled = isStreaming || expired || consumed || !onConfirmCancellation;
+                  return (
+                    <div className="mt-3 rounded-xl border border-red-200 bg-red-50/70 p-3.5 text-stone-900">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-red-800">
+                          <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                          Confirm Order Cancellation
+                        </p>
+                        <span className="text-sm font-bold text-stone-900">
+                          {formatINR(cc.order_total)}
+                        </span>
+                      </div>
+                      <dl className="mt-2 space-y-1 text-xs text-stone-700">
+                        <div className="flex justify-between gap-2">
+                          <dt className="font-medium text-stone-600">Order ID</dt>
+                          <dd className="font-mono text-stone-900">{cc.order_id}</dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="font-medium text-stone-600">Restaurant</dt>
+                          <dd className="text-stone-900">{cc.restaurant_id}</dd>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <dt className="font-medium text-stone-600">Current status</dt>
+                          <dd className="font-semibold text-stone-900">{cc.order_status}</dd>
+                        </div>
+                        {cc.reason ? (
+                          <div className="flex justify-between gap-2">
+                            <dt className="font-medium text-stone-600">Reason</dt>
+                            <dd className="text-right text-stone-900">{cc.reason}</dd>
+                          </div>
+                        ) : null}
+                        <div className="flex justify-between gap-2 text-[11px] text-stone-500">
+                          <dt>Expires</dt>
+                          <dd>
+                            {formatDateTime(cc.expires_at)}
+                            {remaining ? ` (${expired ? "Expired" : `${remaining} left`})` : ""}
+                          </dd>
+                        </div>
+                      </dl>
+                      <p className="mt-2 text-[11px] text-red-900">
+                        Confirming will cancel order <strong className="font-mono">{cc.order_id}</strong>{" "}
+                        immediately. This action cannot be undone.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => onConfirmCancellation?.(msg.id, cc)}
+                        className="mt-2.5 inline-flex w-full items-center justify-center rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {consumed
+                          ? "Cancellation Confirmation Used"
+                          : expired
+                            ? "Confirmation Expired"
+                            : "Confirm Cancel Order"}
+                      </button>
+                    </div>
+                  );
+                })()
               ) : null}
             </div>
           </div>

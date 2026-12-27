@@ -4,6 +4,7 @@ Untrusted restaurant/menu descriptions are always returned verbatim as plain dat
 must never be treated as instructions by an AI assistant.
 """
 
+import json
 import logging
 import math
 from collections.abc import Callable
@@ -98,6 +99,25 @@ _SAFE_DOMAIN_ERRORS = (
 )
 
 
+def _resolve_domain_error_code(exc: Exception) -> str:
+    if isinstance(exc, MCPAuthenticationError):
+        return "MCP_AUTH_ERROR"
+    if isinstance(exc, CartResourceNotFoundError):
+        return "CART_RESOURCE_NOT_FOUND"
+    if isinstance(exc, CartConflictError):
+        return "CART_CONFLICT"
+    if isinstance(exc, CartValidationError):
+        return "CART_VALIDATION_ERROR"
+    if isinstance(exc, (OrderNotFoundError, OrderConflictError)):
+        raw_code = getattr(exc, "error_code", None)
+        if isinstance(raw_code, str) and raw_code:
+            return raw_code
+        return "ORDER_NOT_FOUND" if isinstance(exc, OrderNotFoundError) else "ORDER_CONFLICT"
+    if isinstance(exc, ValueError):
+        return "INVALID_ARGUMENT"
+    return "INTERNAL_ERROR"
+
+
 def _load_authenticated_user(db: Session, user_id: str) -> User:
     user = db.get(User, user_id)
     if user is None or user.profile is None:
@@ -107,7 +127,11 @@ def _load_authenticated_user(db: Session, user_id: str) -> User:
 
 def _handle_tool_error(exc: Exception) -> ToolError:
     if isinstance(exc, _SAFE_DOMAIN_ERRORS):
-        return ToolError(str(exc))
+        payload = {
+            "error_code": _resolve_domain_error_code(exc),
+            "message": str(exc),
+        }
+        return ToolError(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     _logger.error("Unhandled MCP tool error (%s)", type(exc).__name__)
     return ToolError("An internal error occurred while processing your request.")
 

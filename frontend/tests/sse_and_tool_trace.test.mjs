@@ -601,3 +601,53 @@ test("validateSameOriginApprovalUrl rejects userinfo, wrong origin, invalid sche
   );
   assert.equal("approval_url" in preview, false);
 });
+
+test("parseAgentSSEFrame handles cancellation_confirmation and redactSensitiveString scrubs cxl_ tokens", () => {
+  const valid = parseAgentSSEFrame({
+    event: "cancellation_confirmation",
+    data: JSON.stringify({
+      confirmation_ref: "cxl_secret1234567890",
+      order_id: "ord_123",
+      restaurant_id: "R010",
+      order_status: "PLACED",
+      order_total: 250,
+      reason: "Changed mind",
+      expires_at: "2026-12-27T18:00:00Z",
+    }),
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.event.event, "cancellation_confirmation");
+  assert.equal(valid.event.data.order_id, "ord_123");
+
+  const invalid = parseAgentSSEFrame({
+    event: "cancellation_confirmation",
+    data: JSON.stringify({ order_id: "ord_123" }),
+  });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.reason, "invalid_payload");
+
+  const scrubbed = redactSensitiveString("Token cxl_secret1234567890 leaked");
+  assert.equal(scrubbed.includes("cxl_secret1234567890"), false);
+  assert.equal(scrubbed.includes("[REDACTED_CANCELLATION_TOKEN]"), true);
+});
+
+test("summarizeToolResult does not assume PLACED or CANCELLED and validates order statuses", () => {
+  // Missing / invalid statuses must display neutral messages.
+  assert.equal(summarizeToolResult("place_order", { id: "ord-1", total: 250 }), "Order response received (status unavailable).");
+  assert.equal(summarizeToolResult("place_order", { status: null, total: 250 }), "Order response received (status unavailable).");
+  assert.equal(summarizeToolResult("place_order", { status: "FAKE_SUCCESS", total: 250 }), "Order response received (status unavailable).");
+  assert.equal(summarizeToolResult("place_order", { status: 123 }), "Order response received (status unavailable).");
+
+  assert.equal(summarizeToolResult("cancel_order", { id: "ord-1" }), "Order update received (status unavailable).");
+  assert.equal(summarizeToolResult("cancel_order", { status: "" }), "Order update received (status unavailable).");
+  assert.equal(summarizeToolResult("cancel_order", { status: "BOGUS" }), "Order update received (status unavailable).");
+
+  assert.equal(summarizeToolResult("track_order", { id: "ord-1" }), "Order status unavailable.");
+  assert.equal(summarizeToolResult("track_order", { status: "NOT_A_STATUS" }), "Order status unavailable.");
+
+  // Valid known statuses (case-insensitive) display accurately.
+  assert.equal(summarizeToolResult("place_order", { status: "PLACED", total: 250 }), "Order status: PLACED (₹250).");
+  assert.equal(summarizeToolResult("place_order", { status: "placed", total: 250 }), "Order status: PLACED (₹250).");
+  assert.equal(summarizeToolResult("cancel_order", { status: "CANCELLED" }), "Order updated: CANCELLED.");
+  assert.equal(summarizeToolResult("track_order", { status: "out_for_delivery" }), "Order status: OUT_FOR_DELIVERY.");
+});

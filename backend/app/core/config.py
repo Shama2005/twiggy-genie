@@ -66,6 +66,10 @@ class Settings(BaseSettings):
     agent_conversation_ttl_seconds: int = Field(default=1800, gt=0)
     agent_max_conversations: int = Field(default=500, gt=0)
     agent_max_conversations_per_user: int = Field(default=10, ge=1, le=100)
+    agent_cancellation_confirmation_ttl_seconds: int = Field(default=300, ge=30, le=1800)
+    agent_max_history_messages: int = Field(default=40, ge=4, le=200)
+    agent_max_history_chars: int = Field(default=32000, ge=2000, le=200000)
+    agent_max_message_chars: int = Field(default=8000, ge=500, le=50000)
 
     def resolved_frontend_origin(self) -> str:
         """Return normalized explicit frontend origin (no trailing slash, never wildcard)."""

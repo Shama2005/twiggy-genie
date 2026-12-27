@@ -38,6 +38,7 @@ export type AgentEventType =
   | "tool_call_completed"
   | "tool_error"
   | "order_preview"
+  | "cancellation_confirmation"
   | "final_response"
   | "error"
   | "done";
@@ -366,6 +367,15 @@ export interface AgentPendingConfirmationSummary {
   expires_at: string | null;
 }
 
+export interface AgentPendingCancellationSummary {
+  confirmation_ref: string;
+  order_id: string;
+  order_status: string;
+  order_total: number;
+  restaurant_id: string;
+  expires_at: string;
+}
+
 export interface AgentConversationMetadata {
   conversation_id: string;
   turn_count: number;
@@ -373,12 +383,14 @@ export interface AgentConversationMetadata {
   created_at: string;
   updated_at: string;
   pending_confirmation: AgentPendingConfirmationSummary | null;
+  pending_cancellation?: AgentPendingCancellationSummary | null;
 }
 
 export interface AgentChatRequest {
   message: string;
   conversation_id?: string | null;
   explicit_confirmation?: { confirmation_ref: string } | null;
+  explicit_cancellation?: { confirmation_ref: string } | null;
 }
 
 export type ToolErrorOutcome =
@@ -421,6 +433,17 @@ export interface ToolErrorEventData {
   tool_name: string;
   message: string;
   outcome?: ToolErrorOutcome;
+  error_code?: string;
+}
+
+export interface CancellationConfirmationEventData {
+  confirmation_ref: string;
+  order_id: string;
+  restaurant_id: string;
+  order_status: string;
+  order_total: number;
+  reason?: string | null;
+  expires_at: string;
 }
 
 export type OrderPreviewEventData = OrderPreviewResponse;
@@ -448,6 +471,7 @@ export type AgentSSEEvent =
   | { event: "tool_call_completed"; data: ToolCallCompletedEventData }
   | { event: "tool_error"; data: ToolErrorEventData }
   | { event: "order_preview"; data: OrderPreviewEventData }
+  | { event: "cancellation_confirmation"; data: CancellationConfirmationEventData }
   | { event: "final_response"; data: FinalResponseEventData }
   | { event: "error"; data: AgentErrorEventData }
   | { event: "done"; data: DoneEventData };
@@ -508,4 +532,5 @@ export interface ChatMessage {
   is_incomplete?: boolean;
   error_message?: string | null;
   order_preview?: ActiveOrderPreview | null;
+  cancellation_confirmation?: CancellationConfirmationEventData | null;
 }

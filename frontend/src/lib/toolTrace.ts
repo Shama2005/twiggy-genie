@@ -78,6 +78,23 @@ const MUTATING_TOOLS: ReadonlySet<string> = new Set([
   "cancel_order",
 ]);
 
+const KNOWN_ORDER_STATUSES: ReadonlySet<string> = new Set([
+  "PLACED",
+  "ACCEPTED",
+  "PREPARING",
+  "OUT_FOR_DELIVERY",
+  "DELIVERED",
+  "CANCELLED",
+]);
+
+function normalizeOrderStatus(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const normalized = raw.trim().toUpperCase();
+  return KNOWN_ORDER_STATUSES.has(normalized) ? normalized : null;
+}
+
 const SENSITIVE_KEYS: ReadonlySet<string> = new Set([
   "confirmation_id",
   "challenge",
@@ -89,6 +106,7 @@ const SENSITIVE_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 const CONFIRMATION_ID_RE = /\bcnf_[A-Za-z0-9_-]{8,}/g;
+const CANCELLATION_REF_RE = /\bcxl_[A-Za-z0-9_-]{8,}/g;
 const CHALLENGE_RE = /\bhvc_[A-Za-z0-9_-]{8,}/g;
 const CHALLENGE_FRAGMENT_RE = /(#challenge=)[A-Za-z0-9_-]+/g;
 const BEARER_RE = /(bearer\s+)[A-Za-z0-9._-]+/gi;
@@ -104,6 +122,7 @@ export function isMutatingTool(toolName: string): boolean {
 export function redactSensitiveString(input: string): string {
   return input
     .replace(CONFIRMATION_ID_RE, "[REDACTED_CONFIRMATION_TOKEN]")
+    .replace(CANCELLATION_REF_RE, "[REDACTED_CANCELLATION_TOKEN]")
     .replace(CHALLENGE_RE, "[REDACTED_CHALLENGE]")
     .replace(CHALLENGE_FRAGMENT_RE, "$1[REDACTED_CHALLENGE]")
     .replace(BEARER_RE, "$1[REDACTED_TOKEN]")
@@ -265,16 +284,26 @@ export function summarizeToolResult(toolName: string, safeResult: unknown): stri
         : `Preview ready: ₹${total}.`;
     }
     case "place_order": {
-      const status = typeof obj.status === "string" ? obj.status : "PLACED";
-      const total = typeof obj.total === "number" ? ` (₹${obj.total})` : "";
+      const status = normalizeOrderStatus(obj.status);
+      const total =
+        typeof obj.total === "number" && Number.isFinite(obj.total) ? ` (₹${obj.total})` : "";
+      if (!status) {
+        return "Order response received (status unavailable).";
+      }
       return `Order status: ${status}${total}.`;
     }
     case "track_order": {
-      const status = typeof obj.status === "string" ? obj.status : "unknown";
+      const status = normalizeOrderStatus(obj.status);
+      if (!status) {
+        return "Order status unavailable.";
+      }
       return `Order status: ${status}.`;
     }
     case "cancel_order": {
-      const status = typeof obj.status === "string" ? obj.status : "CANCELLED";
+      const status = normalizeOrderStatus(obj.status);
+      if (!status) {
+        return "Order update received (status unavailable).";
+      }
       return `Order updated: ${status}.`;
     }
     default:
