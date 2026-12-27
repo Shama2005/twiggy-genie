@@ -47,6 +47,80 @@ from app.agent.mcp_client import (
 )
 from app.agent.prompts import GENIE_SYSTEM_PROMPT, wrap_untrusted_tool_result
 
+_LLM_SEARCH_RESTAURANTS_LIMIT = 6
+_LLM_SEARCH_RESTAURANT_FIELDS: tuple[str, ...] = (
+    "id",
+    "name",
+    "city",
+    "cuisine",
+    "rating",
+    "price_band",
+    "avg_dish_price",
+    "is_available_now",
+    "compatible_dish_count",
+    "description_flagged",
+)
+
+
+def _compact_search_restaurants_for_llm(result: Any) -> Any:
+    """Build a compact, safety-preserving `search_restaurants` projection for the LLM.
+
+    Leaves the underlying MCP/REST responses and SSE `tool_call_completed` payload intact
+    while capping multi-restaurant results so local models do not blow past their context
+    window during prompt evaluation.
+    """
+    if not isinstance(result, dict):
+        return result
+    raw_items = result.get("items")
+    if not isinstance(raw_items, list):
+        return result
+
+    raw_total = result.get("total")
+    if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= len(raw_items):
+        total_matches = raw_total
+    else:
+        total_matches = len(raw_items)
+
+    sliced = raw_items[:_LLM_SEARCH_RESTAURANTS_LIMIT]
+    include_single_description = len(raw_items) == 1
+    compact_items: list[Any] = []
+    for item in sliced:
+        if not isinstance(item, dict):
+            compact_items.append(item)
+            continue
+        entry: dict[str, Any] = {
+            key: item[key] for key in _LLM_SEARCH_RESTAURANT_FIELDS if key in item
+        }
+        if item.get("description_flagged") is True and item.get("description_flag_reasons"):
+            entry["description_flag_reasons"] = item["description_flag_reasons"]
+        eta = item.get("eta")
+        if isinstance(eta, dict) and "eta_minutes" in eta:
+            entry["eta_minutes"] = eta["eta_minutes"]
+        if include_single_description and "description" in item:
+            entry["description"] = item["description"]
+        compact_items.append(entry)
+
+    compact: dict[str, Any] = {
+        "items": compact_items,
+        "returned_count": len(compact_items),
+        "total_matches": total_matches,
+        "results_truncated": total_matches > len(compact_items),
+    }
+    if compact_items:
+        compact["price_note"] = (
+            "avg_dish_price and max_avg_price reflect restaurant average menu price, "
+            "NOT a guaranteed maximum individual dish price. Use get_menu(restaurant_id, "
+            "max_price=...) for dish-level budgets."
+        )
+    if total_matches > len(compact_items):
+        compact["truncation_note"] = (
+            f"Showing top {len(compact_items)} of {total_matches} matching restaurants "
+            "in existing ranked order. Additional matches exist; do not claim these "
+            "are all matching restaurants."
+        )
+    return compact
+
+
 _logger = logging.getLogger(__name__)
 
 # G8: Structured trusted domain error codes (never inferred from untrusted message substrings).
@@ -2047,12 +2121,17 @@ class AgentOrchestrator:
                                 )
                                 # Record and persist balanced history BEFORE yielding any event that
                                 # could suspend execution and be cancelled on client disconnect.
+                                llm_result = (
+                                    _compact_search_restaurants_for_llm(safe_result)
+                                    if tc.name == "search_restaurants"
+                                    else safe_result
+                                )
                                 working_messages.append(
                                     {
                                         "role": "tool",
                                         "tool_call_id": tc.id,
                                         "tool_name": tc.name,
-                                        "content": wrap_untrusted_tool_result(tc.name, safe_result),
+                                        "content": wrap_untrusted_tool_result(tc.name, llm_result),
                                     }
                                 )
                                 tool_progress_made = True
