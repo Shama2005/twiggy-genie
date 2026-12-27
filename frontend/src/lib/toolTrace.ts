@@ -19,7 +19,9 @@ import type {
 const APPROVAL_PATH_RE = /^\/approve-order\/[A-Za-z0-9_-]+$/;
 const CHALLENGE_HASH_RE = /^#challenge=[A-Za-z0-9_-]{8,}$/;
 
-function validateSameOriginApprovalUrl(
+const AUTHORITY_AT_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*@/;
+
+export function validateSameOriginApprovalUrl(
   url: unknown,
   expectedOrigin: string | null | undefined,
 ): string | null {
@@ -31,6 +33,9 @@ function validateSameOriginApprovalUrl(
   if (!trimmedUrl || !trimmedOrigin) {
     return null;
   }
+  if (AUTHORITY_AT_RE.test(trimmedUrl) || AUTHORITY_AT_RE.test(trimmedOrigin)) {
+    return null;
+  }
   let expected: URL;
   let parsed: URL;
   try {
@@ -40,6 +45,15 @@ function validateSameOriginApprovalUrl(
     return null;
   }
   if (expected.protocol !== "http:" && expected.protocol !== "https:") {
+    return null;
+  }
+  if (expected.username || expected.password || parsed.username || parsed.password) {
+    return null;
+  }
+  if (
+    parsed.protocol !== expected.protocol ||
+    parsed.host.toLowerCase() !== expected.host.toLowerCase()
+  ) {
     return null;
   }
   if (parsed.origin !== expected.origin) {

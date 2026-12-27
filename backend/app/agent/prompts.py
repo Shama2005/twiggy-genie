@@ -1,5 +1,6 @@
 """System prompt and untrusted-data fencing for the Twiggy Genie agent."""
 
+import html
 import json
 from typing import Any
 
@@ -55,8 +56,13 @@ def wrap_untrusted_tool_result(
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
     )
+    safe_tool_name = (
+        html.escape(str(tool_name), quote=True)
+        .replace("\r", "&#13;")
+        .replace("\n", "&#10;")
+    )
     return (
-        f'<untrusted_tool_data tool="{tool_name}">\n'
+        f'<untrusted_tool_data tool="{safe_tool_name}">\n'
         f"{escaped}\n"
         f"</untrusted_tool_data>"
     )

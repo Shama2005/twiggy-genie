@@ -490,11 +490,41 @@ class AgentOrchestrator:
                                     # Inject server-held confirmation_id ONLY after gate approval,
                                     # and revalidate the substituted args against the exact MCP schema.
                                     effective_args = {"confirmation_id": pending.confirmation_id}
-                                    validate_tool_invocation(
-                                        tool_name=tc.name,
-                                        arguments=effective_args,
-                                        available_tools=available_tools,
-                                    )
+                                    try:
+                                        validate_tool_invocation(
+                                            tool_name=tc.name,
+                                            arguments=effective_args,
+                                            available_tools=available_tools,
+                                        )
+                                    except MCPValidationError as exc:
+                                        raw_err = str(exc)
+                                        if pending.confirmation_id:
+                                            raw_err = raw_err.replace(
+                                                pending.confirmation_id,
+                                                "[REDACTED_CONFIRMATION_TOKEN]",
+                                            )
+                                        err_msg = redact_sensitive_text(raw_err)
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "Call was rejected before execution "
+                                                    "and did not run."
+                                                ),
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
                                     safe_args = {"confirmation_ref": pending.confirmation_ref}
 
                                 yield AgentEvent(

@@ -77,6 +77,8 @@ class Settings(BaseSettings):
             raise RuntimeError(
                 f"Invalid FRONTEND_ORIGIN={self.frontend_origin!r}; expected http(s)://host[:port]."
             )
+        if parsed.username is not None or parsed.password is not None:
+            raise RuntimeError("FRONTEND_ORIGIN must not contain credentials (username or password).")
         if parsed.path or parsed.query or parsed.fragment:
             raise RuntimeError(
                 f"FRONTEND_ORIGIN={self.frontend_origin!r} must not contain a path, query, or fragment."

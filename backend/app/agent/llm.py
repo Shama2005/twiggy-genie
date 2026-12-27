@@ -139,7 +139,11 @@ def parse_ollama_chat_response(
         raise LLMResponseError("Model returned a non-object response payload.")
 
     if isinstance(payload.get("error"), str) and payload["error"].strip():
-        _logger.warning("Ollama returned error payload: %s", payload["error"])
+        _logger.warning(
+            "Ollama returned error payload (category=error_payload, error_type=%s, length=%d)",
+            type(payload["error"]).__name__,
+            len(payload["error"]),
+        )
         raise LLMResponseError("The local AI model returned an error.")
 
     message = payload.get("message")
@@ -227,7 +231,10 @@ class OllamaClient:
                     resp = await client.post(url, json=body)
                     latency = time.perf_counter() - start
                     if resp.status_code >= 400:
-                        _logger.warning("Ollama HTTP %d", resp.status_code)
+                        _logger.warning(
+                            "Ollama HTTP error (category=http_error, status=%d)",
+                            resp.status_code,
+                        )
                         raise LLMResponseError(
                             f"The local AI model returned HTTP {resp.status_code}."
                         )
@@ -248,7 +255,10 @@ class OllamaClient:
 
                 async with client.stream("POST", url, json=body) as resp:
                     if resp.status_code >= 400:
-                        _logger.warning("Ollama streaming HTTP %d", resp.status_code)
+                        _logger.warning(
+                            "Ollama streaming HTTP error (category=http_error, status=%d)",
+                            resp.status_code,
+                        )
                         raise LLMResponseError(
                             f"The local AI model returned HTTP {resp.status_code}."
                         )
@@ -267,7 +277,11 @@ class OllamaClient:
                                 "The local AI model returned an invalid stream chunk."
                             )
                         if isinstance(chunk.get("error"), str) and chunk["error"].strip():
-                            _logger.warning("Ollama stream error: %s", chunk["error"])
+                            _logger.warning(
+                                "Ollama stream returned error payload (category=stream_error_payload, error_type=%s, length=%d)",
+                                type(chunk["error"]).__name__,
+                                len(chunk["error"]),
+                            )
                             raise LLMResponseError("The local AI model returned an error.")
 
                         if isinstance(chunk.get("model"), str):

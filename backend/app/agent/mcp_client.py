@@ -85,11 +85,33 @@ class MCPClient(Protocol):
         ...
 
 
+def _describe_non_text_block(block: Any) -> str:
+    block_type = getattr(block, "type", None)
+    safe_type = block_type.strip() if isinstance(block_type, str) and block_type.strip() else "unknown"
+    return safe_type
+
+
+def _parse_text_block(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
 def _extract_mcp_result_payload(tool_name: str, result: Any) -> MCPToolResult:
     is_error = bool(getattr(result, "isError", False))
     if is_error:
         blocks = getattr(result, "content", None) or []
-        message = " ".join(getattr(block, "text", str(block)) for block in blocks).strip()
+        parts: list[str] = []
+        for block in blocks:
+            raw_text = getattr(block, "text", None)
+            if isinstance(raw_text, str):
+                stripped = raw_text.strip()
+                if stripped:
+                    parts.append(stripped)
+            elif block is not None:
+                parts.append(f"[non-text content block: {_describe_non_text_block(block)}]")
+        message = " ".join(parts).strip()
         return MCPToolResult(
             tool_name=tool_name,
             is_error=True,
@@ -103,15 +125,30 @@ def _extract_mcp_result_payload(tool_name: str, result: Any) -> MCPToolResult:
         return MCPToolResult(tool_name=tool_name, is_error=False, data=dict(structured))
 
     blocks = getattr(result, "content", None) or []
-    if blocks:
-        text = getattr(blocks[0], "text", "")
-        if isinstance(text, str) and text.strip():
-            try:
-                return MCPToolResult(tool_name=tool_name, is_error=False, data=json.loads(text))
-            except json.JSONDecodeError:
-                return MCPToolResult(tool_name=tool_name, is_error=False, data=text)
+    parsed_items: list[Any] = []
+    saw_non_text = False
+    for block in blocks:
+        if block is None:
+            continue
+        raw_text = getattr(block, "text", None)
+        if isinstance(raw_text, str):
+            stripped = raw_text.strip()
+            if stripped:
+                parsed_items.append(_parse_text_block(stripped))
+        else:
+            saw_non_text = True
+            parsed_items.append(
+                {
+                    "type": _describe_non_text_block(block),
+                    "omitted": True,
+                }
+            )
 
-    return MCPToolResult(tool_name=tool_name, is_error=False, data={})
+    if not parsed_items:
+        return MCPToolResult(tool_name=tool_name, is_error=False, data={})
+    if len(parsed_items) == 1 and not saw_non_text:
+        return MCPToolResult(tool_name=tool_name, is_error=False, data=parsed_items[0])
+    return MCPToolResult(tool_name=tool_name, is_error=False, data=parsed_items)
 
 
 def _assert_finite_numbers(value: Any, *, path: str = "") -> None:

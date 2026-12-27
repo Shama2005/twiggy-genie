@@ -19,6 +19,7 @@ import {
   resolveStreamInterrupt,
   summarizeToolResult,
   toActiveOrderPreview,
+  validateSameOriginApprovalUrl,
 } from "../src/lib/toolTrace.ts";
 
 test("SSE parser handles arbitrary 1-character chunk boundaries and split CRLF", () => {
@@ -495,4 +496,108 @@ test("resolveStreamInterrupt separates outcome_unknown updates from cart refresh
   assert.equal(settledRes.shouldRefreshCart, false);
   assert.equal(settledRes.entries[0].status, "completed");
   assert.equal(settledRes.entries[1].status, "executed_error");
+});
+
+test("validateSameOriginApprovalUrl rejects userinfo, wrong origin, invalid schemes, and malformed URLs", () => {
+  const origin = "http://localhost:3000";
+  const valid = "http://localhost:3000/approve-order/ref_123#challenge=hvc_12345678";
+
+  assert.equal(validateSameOriginApprovalUrl(valid, origin), valid);
+  assert.equal(validateSameOriginApprovalUrl(valid, `${origin}/`), valid);
+
+  // Userinfo variants must be rejected (never silently stripped).
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "http://user:pass@localhost:3000/approve-order/ref_123#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "http://user@localhost:3000/approve-order/ref_123#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "http://:pass@localhost:3000/approve-order/ref_123#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "http://@localhost:3000/approve-order/ref_123#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+  assert.equal(validateSameOriginApprovalUrl(valid, "http://user:pass@localhost:3000"), null);
+
+  // Wrong origin, invalid scheme, query string, wrong path, malformed URL.
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "https://evil.example/approve-order/ref_123#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "http://localhost:3001/approve-order/ref_123#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "javascript://localhost:3000/approve-order/ref_123#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "ftp://localhost:3000/approve-order/ref_123#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+  assert.equal(validateSameOriginApprovalUrl("not-a-valid-url", origin), null);
+  assert.equal(
+    validateSameOriginApprovalUrl(
+      "http://localhost:3000/approve-order/ref_123?leak=1#challenge=hvc_12345678",
+      origin,
+    ),
+    null,
+  );
+
+  // toActiveOrderPreview must drop userinfo approval URLs as well.
+  const preview = toActiveOrderPreview(
+    {
+      cart_id: "cart1",
+      cart_version: 1,
+      restaurant_id: "R001",
+      items: [],
+      subtotal: 2500,
+      total: 2500,
+      delivery_address: "12th Main",
+      delivery_city: "Bengaluru",
+      eta_minutes: 30,
+      eta_basis: "city_centroid_fallback",
+      default_budget: 2000,
+      exceeds_default_budget: true,
+      requires_extra_confirmation: true,
+      confirmation_id: "cnf_secret_12345678",
+      confirmation_ref: "ref_123",
+      expires_at: "2026-12-27T17:00:00Z",
+      approval_url: "http://user:pass@localhost:3000/approve-order/ref_123#challenge=hvc_12345678",
+      warnings: [],
+      validation_errors: [],
+    },
+    origin,
+  );
+  assert.equal("approval_url" in preview, false);
 });

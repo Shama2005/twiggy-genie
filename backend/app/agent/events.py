@@ -54,7 +54,11 @@ def is_valid_approval_url(url: Any, *, frontend_origin: str | None) -> bool:
     expected = urlsplit(frontend_origin.strip().rstrip("/"))
     if expected.scheme not in {"http", "https"} or not expected.netloc:
         return False
+    if expected.username is not None or expected.password is not None:
+        return False
     parsed = urlsplit(url.strip())
+    if parsed.username is not None or parsed.password is not None:
+        return False
     if parsed.scheme.lower() != expected.scheme.lower():
         return False
     if parsed.netloc.lower() != expected.netloc.lower():
