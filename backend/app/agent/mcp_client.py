@@ -251,11 +251,20 @@ def validate_tool_invocation(
     if errors:
         first = errors[0]
         location = ".".join(str(p) for p in first.path)
+        props = schema.get("properties")
+        allowed_args = sorted(props.keys()) if isinstance(props, dict) else []
+        allowed_suffix = (
+            f" Allowed arguments: {', '.join(allowed_args)}."
+            if allowed_args
+            else " This tool accepts no arguments."
+        )
         if location:
             raise MCPValidationError(
-                f"Invalid argument '{location}' for '{tool_name}': {first.message}"
+                f"Invalid argument '{location}' for '{tool_name}': {first.message}.{allowed_suffix}"
             )
-        raise MCPValidationError(f"Invalid arguments for '{tool_name}': {first.message}")
+        raise MCPValidationError(
+            f"Invalid arguments for '{tool_name}': {first.message}.{allowed_suffix}"
+        )
 
 
 def _convert_mcp_tools(raw_tools: list[Any]) -> list[LLMToolDefinition]:

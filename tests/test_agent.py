@@ -3204,3 +3204,617 @@ def test_g10_extract_mcp_result_payload_multiple_and_mixed_blocks() -> None:
     assert res_err.is_error is True
     assert res_err.data == "Allergen blocked. [non-text content block: image]"
     assert "SECRET_BINARY" not in res_err.data
+
+
+# --- Targeted fix: search_restaurants schema accuracy & bounded read-only retry ---
+
+
+def test_search_restaurants_prompt_and_real_mcp_schema_accuracy(
+    agent_env: dict[str, Any],
+) -> None:
+    """Prompt, MCP docstrings, and strict schema validation stay aligned with real MCP schemas."""
+    from app.agent.mcp_client import MCPValidationError, validate_tool_invocation
+    from app.agent.prompts import GENIE_SYSTEM_PROMPT
+
+    assert "max_price_band" in GENIE_SYSTEM_PROMPT
+    assert "max_avg_price" in GENIE_SYSTEM_PROMPT
+    assert "NOT a guaranteed maximum individual dish price" in GENIE_SYSTEM_PROMPT
+    assert "Do NOT pass `max_price` or `exclude_allergens` to `search_restaurants`" in GENIE_SYSTEM_PROMPT
+    assert "Never invent, rename, or add tool arguments" in GENIE_SYSTEM_PROMPT
+
+    mcp_client: TwiggyMCPClient = agent_env["mcp_client"]
+    token: str = agent_env["alice_token"]
+
+    async def _fetch_tools() -> dict[str, LLMToolDefinition]:
+        async with mcp_client.open_session(token) as session:
+            return {t.name: t for t in await session.list_tools()}
+
+    tools = asyncio.run(_fetch_tools())
+    search_tool = tools["search_restaurants"]
+    menu_tool = tools["get_menu"]
+
+    search_props = set(search_tool.parameters["properties"].keys())
+    menu_props = set(menu_tool.parameters["properties"].keys())
+    assert "max_price" not in search_props
+    assert "exclude_allergens" not in search_props
+    assert {"max_price_band", "max_avg_price", "veg_only", "jain_only"}.issubset(search_props)
+    assert {"max_price", "exclude_allergens"}.issubset(menu_props)
+    assert "NOT a guaranteed maximum individual dish price" in search_tool.description
+    assert "Do NOT pass `max_price`" in search_tool.description
+
+    # Strict validation still rejects unsupported keys and aliases, and lists allowed args.
+    for bad_args in (
+        {"city": "Bengaluru", "veg_only": True, "max_price": 400},
+        {"city": "Bengaluru", "budget": 400},
+        {"city": "Bengaluru", "exclude_allergens": ["peanut"]},
+    ):
+        with pytest.raises(MCPValidationError) as exc_info:
+            validate_tool_invocation(
+                tool_name="search_restaurants",
+                arguments=bad_args,
+                available_tools=tools,
+            )
+        msg = str(exc_info.value)
+        assert "additional properties" in msg.lower()
+        assert "Allowed arguments:" in msg
+        for prop in ("city", "max_avg_price", "max_price_band", "veg_only"):
+            assert prop in msg
+
+
+def test_invalid_search_restaurants_max_price_recovers_in_one_retry_without_hitting_mcp(
+    agent_env: dict[str, Any],
+) -> None:
+    """Invalid max_price on search_restaurants is blocked pre-execution, then recovers once."""
+    client: TestClient = agent_env["client"]
+    headers = {"Authorization": f"Bearer {agent_env['alice_token']}"}
+    base_mcp: TwiggyMCPClient = agent_env["mcp_client"]
+    recorded_mcp_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class SpyMCPSession:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        async def list_tools(self) -> list[LLMToolDefinition]:
+            return await self._inner.list_tools()
+
+        async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> MCPToolResult:
+            recorded_mcp_calls.append((tool_name, dict(arguments)))
+            return await self._inner.call_tool(tool_name, arguments)
+
+    class SpyMCPClient:
+        def open_session(self, access_token: str) -> Any:
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def _ctx() -> Any:
+                async with base_mcp.open_session(access_token) as inner:
+                    yield SpyMCPSession(inner)
+
+            return _ctx()
+
+    llm = ScriptedLLM(
+        [
+            # Round 1: model mistakenly passes max_price to search_restaurants.
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="s1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "veg_only": True, "max_price": 400},
+                    )
+                ],
+            ),
+            # Round 2: model corrects using canonical search_restaurants schema.
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="s2",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "veg_only": True},
+                    )
+                ],
+            ),
+            # Round 3: model checks menu for dishes under ₹400 (R007 avg price is > ₹950).
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="m1",
+                        name="get_menu",
+                        arguments={"restaurant_id": "R007", "max_price": 400, "compatible_only": True},
+                    )
+                ],
+            ),
+            LLMResponse(
+                content=(
+                    "Dosa Junction 7 (R007) has vegetarian dishes under ₹400, including "
+                    "Paneer Masala Dosa for ₹250. Note: restaurant search only filters by "
+                    "average price, not guaranteed max dish price."
+                )
+            ),
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_mcp_client] = lambda: SpyMCPClient()
+
+    resp = client.post(
+        "/api/agent/chat",
+        headers=headers,
+        json={"message": "Find vegetarian restaurants in Bengaluru under ₹400"},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    errors = [d for n, d in events if n == "tool_error"]
+    assert len(errors) == 1
+    assert errors[0]["tool_name"] == "search_restaurants"
+    assert errors[0]["outcome"] == "rejected_before_execution"
+    assert "max_price" in errors[0]["message"]
+    assert "Allowed arguments:" in errors[0]["message"]
+
+    # Invalid call NEVER reached the MCP server.
+    assert recorded_mcp_calls == [
+        ("search_restaurants", {"city": "Bengaluru", "veg_only": True}),
+        ("get_menu", {"restaurant_id": "R007", "max_price": 400, "compatible_only": True}),
+    ]
+
+    # LLM saw allowed_arguments and the bounded one-time retry guidance.
+    round2_tool_msgs = [m for m in llm.calls[1]["messages"] if m.get("role") == "tool"]
+    assert len(round2_tool_msgs) == 1
+    assert "allowed_arguments" in round2_tool_msgs[0]["content"]
+    assert "max_avg_price" in round2_tool_msgs[0]["content"]
+    assert "ONCE" in round2_tool_msgs[0]["content"]
+
+    # Menu check found Paneer Masala Dosa (₹250) and excluded Royal Veg Feast (₹2500).
+    menu_res = next(
+        d["result"]
+        for n, d in events
+        if n == "tool_call_completed" and d["tool_name"] == "get_menu"
+    )
+    dish_ids = {item["id"] for item in menu_res.get("items", menu_res.get("dishes", []))}
+    assert "D0101" in dish_ids
+    assert "D0102" not in dish_ids
+    assert events[-1] == ("done", {"status": "ok"})
+
+
+def test_repeated_invalid_read_only_arguments_terminate_gracefully(
+    agent_env: dict[str, Any],
+) -> None:
+    """After one failed correction attempt, orchestrator stops cleanly without looping."""
+    client: TestClient = agent_env["client"]
+    headers = {"Authorization": f"Bearer {agent_env['alice_token']}"}
+    base_mcp: TwiggyMCPClient = agent_env["mcp_client"]
+    mcp_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class SpyMCPSession:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        async def list_tools(self) -> list[LLMToolDefinition]:
+            return await self._inner.list_tools()
+
+        async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> MCPToolResult:
+            mcp_calls.append((tool_name, dict(arguments)))
+            return await self._inner.call_tool(tool_name, arguments)
+
+    class SpyMCPClient:
+        def open_session(self, access_token: str) -> Any:
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def _ctx() -> Any:
+                async with base_mcp.open_session(access_token) as inner:
+                    yield SpyMCPSession(inner)
+
+            return _ctx()
+
+    # Scripted LLM keeps repeating invalid arguments far beyond the 1-retry limit.
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id=f"bad_{i}",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "veg_only": True, "max_price": 400},
+                    )
+                ],
+            )
+            for i in range(6)
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_mcp_client] = lambda: SpyMCPClient()
+
+    resp = client.post(
+        "/api/agent/chat",
+        headers=headers,
+        json={"message": "Find vegetarian restaurants in Bengaluru under ₹400"},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    # Exactly 2 LLM calls (initial invalid attempt + 1 bounded retry), never 6 rounds.
+    assert len(llm.calls) == 2
+    assert mcp_calls == []
+
+    errors = [d for n, d in events if n == "tool_error"]
+    assert len(errors) == 2
+    assert all(e["outcome"] == "rejected_before_execution" for e in errors)
+
+    final_ev = next(d for n, d in events if n == "final_response")
+    assert "search_restaurants" in final_ev["content"]
+    assert "max_avg_price" in final_ev["content"]
+    assert "menu" in final_ev["content"].lower()
+    assert events[-1] == ("done", {"status": "ok"})
+
+
+def test_search_restaurants_veg_bengaluru_without_price_constraint(
+    agent_env: dict[str, Any],
+) -> None:
+    """Valid search_restaurants without a price filter succeeds cleanly with zero errors."""
+    client: TestClient = agent_env["client"]
+    headers = {"Authorization": f"Bearer {agent_env['alice_token']}"}
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="ok_1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "veg_only": True},
+                    )
+                ],
+            ),
+            LLMResponse(content="I found Dosa Junction 7 (R007) in Bengaluru."),
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm
+
+    resp = client.post(
+        "/api/agent/chat",
+        headers=headers,
+        json={"message": "Find vegetarian restaurants in Bengaluru"},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert [d for n, d in events if n == "tool_error"] == []
+    search_res = next(
+        d["result"]
+        for n, d in events
+        if n == "tool_call_completed" and d["tool_name"] == "search_restaurants"
+    )
+    assert any(r["id"] == "R007" for r in search_res["items"])
+    assert events[-1] == ("done", {"status": "ok"})
+
+
+def test_repeated_invalid_args_with_sibling_call_and_mutating_zero_retry(
+    agent_env: dict[str, Any],
+) -> None:
+    """Sibling calls after exhausted retry stay balanced; mutating tools never get retry guidance."""
+    client: TestClient = agent_env["client"]
+    headers = {"Authorization": f"Bearer {agent_env['alice_token']}"}
+    store: ConversationStore = agent_env["store"]
+    base_mcp: TwiggyMCPClient = agent_env["mcp_client"]
+    mcp_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class SpyMCPSession:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        async def list_tools(self) -> list[LLMToolDefinition]:
+            return await self._inner.list_tools()
+
+        async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> MCPToolResult:
+            mcp_calls.append((tool_name, dict(arguments)))
+            return await self._inner.call_tool(tool_name, arguments)
+
+    class SpyMCPClient:
+        def open_session(self, access_token: str) -> Any:
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def _ctx() -> Any:
+                async with base_mcp.open_session(access_token) as inner:
+                    yield SpyMCPSession(inner)
+
+            return _ctx()
+
+    # Batch with 2 invalid search_restaurants calls followed by view_cart sibling,
+    # plus a mutating add_to_cart invalid call first.
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="mut_bad",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D0101", "unexpected": 1},
+                    ),
+                    LLMToolCall(
+                        id="ro_bad_1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "max_price": 400},
+                    ),
+                    LLMToolCall(
+                        id="ro_bad_2",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "max_price": 300},
+                    ),
+                    LLMToolCall(
+                        id="sibling_vc",
+                        name="view_cart",
+                        arguments={},
+                    ),
+                ],
+            ),
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_mcp_client] = lambda: SpyMCPClient()
+
+    resp = client.post(
+        "/api/agent/chat",
+        headers=headers,
+        json={"message": "Add item and search under ₹400"},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert mcp_calls == []
+    assert len(llm.calls) == 1
+    assert events[-1] == ("done", {"status": "ok"})
+
+    conv_id = next(d["conversation_id"] for n, d in events if n == "conversation_init")
+    conv = store.get(user_id=agent_env["alice_id"], conversation_id=conv_id)
+    tool_msgs = [m for m in conv.messages if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == [
+        "mut_bad",
+        "ro_bad_1",
+        "ro_bad_2",
+        "sibling_vc",
+    ]
+    # Mutating invalid call must NOT receive retry guidance.
+    assert "retry" not in tool_msgs[0]["content"].lower()
+    # First read-only invalid call gets one-time retry guidance.
+    assert "ONCE" in tool_msgs[1]["content"]
+    # Sibling after exhausted retry is explicitly marked not_started.
+    assert "not_started" in tool_msgs[3]["content"]
+
+
+def test_turn2_recovery_resets_read_only_invalid_arg_counter(
+    agent_env: dict[str, Any],
+) -> None:
+    """After Turn 1 exhausts the read-only retry, Turn 2 runs normally with a fresh counter."""
+    client: TestClient = agent_env["client"]
+    headers = {"Authorization": f"Bearer {agent_env['alice_token']}"}
+    store: ConversationStore = agent_env["store"]
+    base_mcp: TwiggyMCPClient = agent_env["mcp_client"]
+    mcp_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class SpyMCPSession:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        async def list_tools(self) -> list[LLMToolDefinition]:
+            return await self._inner.list_tools()
+
+        async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> MCPToolResult:
+            mcp_calls.append((tool_name, dict(arguments)))
+            return await self._inner.call_tool(tool_name, arguments)
+
+    class SpyMCPClient:
+        def open_session(self, access_token: str) -> Any:
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def _ctx() -> Any:
+                async with base_mcp.open_session(access_token) as inner:
+                    yield SpyMCPSession(inner)
+
+            return _ctx()
+
+    # Turn 1: exhausts the read-only invalid-argument retry (2 invalid calls).
+    llm_t1 = ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="t1_bad_1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "veg_only": True, "max_price": 400},
+                    )
+                ],
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="t1_bad_2",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "veg_only": True, "max_price": 300},
+                    )
+                ],
+            ),
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm_t1
+    app.dependency_overrides[get_mcp_client] = lambda: SpyMCPClient()
+
+    r1 = client.post(
+        "/api/agent/chat",
+        headers=headers,
+        json={"message": "Find vegetarian restaurants in Bengaluru under ₹400"},
+    )
+    assert r1.status_code == 200
+    events1 = _parse_sse(r1.text)
+    assert len(llm_t1.calls) == 2
+    assert mcp_calls == []
+    assert events1[-1] == ("done", {"status": "ok"})
+    conv_id = next(d["conversation_id"] for n, d in events1 if n == "conversation_init")
+
+    # Turn 2: fresh retry counter allows 1 invalid attempt followed by a successful valid retry.
+    llm_t2 = ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="t2_bad_1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "veg_only": True, "max_price": 400},
+                    )
+                ],
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="t2_ok_1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "veg_only": True},
+                    )
+                ],
+            ),
+            LLMResponse(content="Found Dosa Junction 7 (R007) in Bengaluru."),
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm_t2
+
+    r2 = client.post(
+        "/api/agent/chat",
+        headers=headers,
+        json={
+            "conversation_id": conv_id,
+            "message": "Find vegetarian restaurants in Bengaluru",
+        },
+    )
+    assert r2.status_code == 200
+    events2 = _parse_sse(r2.text)
+    assert len(llm_t2.calls) == 3
+    assert mcp_calls == [("search_restaurants", {"city": "Bengaluru", "veg_only": True})]
+    assert len([d for n, d in events2 if n == "tool_error"]) == 1
+    round2_tool_msgs = [m for m in llm_t2.calls[1]["messages"] if m.get("role") == "tool"]
+    assert round2_tool_msgs[-1]["tool_call_id"] == "t2_bad_1"
+    assert "ONCE" in round2_tool_msgs[-1]["content"]
+    search_res = next(
+        d["result"]
+        for n, d in events2
+        if n == "tool_call_completed" and d["tool_name"] == "search_restaurants"
+    )
+    assert any(r["id"] == "R007" for r in search_res["items"])
+    assert events2[-1] == ("done", {"status": "ok"})
+
+    # Conversation history across both turns stays strictly balanced.
+    conv = store.get(user_id=agent_env["alice_id"], conversation_id=conv_id)
+    issued_ids: list[str] = []
+    result_ids: list[str] = []
+    for msg in conv.messages:
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            issued_ids.extend(tc["id"] for tc in msg["tool_calls"])
+        elif msg.get("role") == "tool":
+            result_ids.append(msg["tool_call_id"])
+    assert issued_ids == ["t1_bad_1", "t1_bad_2", "t2_bad_1", "t2_ok_1"]
+    assert result_ids == issued_ids
+
+
+def test_exhausted_read_only_retry_blocks_mutating_sibling_without_execution(
+    agent_env: dict[str, Any],
+) -> None:
+    """A mutating sibling after an exhausted read-only retry is marked not_started and never runs."""
+    client: TestClient = agent_env["client"]
+    headers = {"Authorization": f"Bearer {agent_env['alice_token']}"}
+    store: ConversationStore = agent_env["store"]
+    base_mcp: TwiggyMCPClient = agent_env["mcp_client"]
+    mcp_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class SpyMCPSession:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        async def list_tools(self) -> list[LLMToolDefinition]:
+            return await self._inner.list_tools()
+
+        async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> MCPToolResult:
+            mcp_calls.append((tool_name, dict(arguments)))
+            return await self._inner.call_tool(tool_name, arguments)
+
+    class SpyMCPClient:
+        def open_session(self, access_token: str) -> Any:
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def _ctx() -> Any:
+                async with base_mcp.open_session(access_token) as inner:
+                    yield SpyMCPSession(inner)
+
+            return _ctx()
+
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="ro_bad_1",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "max_price": 400},
+                    ),
+                    LLMToolCall(
+                        id="ro_bad_2",
+                        name="search_restaurants",
+                        arguments={"city": "Bengaluru", "max_price": 300},
+                    ),
+                    LLMToolCall(
+                        id="sib_add",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D0101", "quantity": 1},
+                    ),
+                ],
+            ),
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_mcp_client] = lambda: SpyMCPClient()
+
+    resp = client.post(
+        "/api/agent/chat",
+        headers=headers,
+        json={"message": "Search under ₹400 and add Paneer Masala Dosa"},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+
+    assert len(llm.calls) == 1
+    assert mcp_calls == []
+    assert [d for n, d in events if n == "tool_call_completed"] == []
+    assert events[-1] == ("done", {"status": "ok"})
+
+    # Verify the cart was not mutated.
+    cart_resp = client.get("/api/cart", headers=headers)
+    assert cart_resp.status_code == 200
+    assert cart_resp.json()["items"] == []
+
+    # Verify exact 1:1 balanced tool-call/result history and single not_started result.
+    conv_id = next(d["conversation_id"] for n, d in events if n == "conversation_init")
+    conv = store.get(user_id=agent_env["alice_id"], conversation_id=conv_id)
+    issued_ids: list[str] = []
+    tool_msgs: list[dict[str, Any]] = []
+    for msg in conv.messages:
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            issued_ids.extend(tc["id"] for tc in msg["tool_calls"])
+        elif msg.get("role") == "tool":
+            tool_msgs.append(msg)
+
+    assert issued_ids == ["ro_bad_1", "ro_bad_2", "sib_add"]
+    assert [m["tool_call_id"] for m in tool_msgs] == issued_ids
+
+    sib_msgs = [m for m in tool_msgs if m["tool_call_id"] == "sib_add"]
+    assert len(sib_msgs) == 1
+    assert '"status":"error"' in sib_msgs[0]["content"]
+    assert '"outcome":"not_started"' in sib_msgs[0]["content"]

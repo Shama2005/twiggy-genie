@@ -597,6 +597,8 @@ class AgentOrchestrator:
                 in_flight_batch: list[LLMToolCall] = []
                 in_flight_resolved = 0
                 seen_mutating_actions: dict[str, str] = {}
+                invalid_arg_attempts_by_tool: dict[str, int] = {}
+                stop_turn_after_invalid_args = False
                 placed_order_ids_this_turn: set[str] = set()
                 cancelled_order_ids_this_turn: set[str] = set()
                 unknown_cancel_order_ids_this_turn: set[str] = set()
@@ -895,17 +897,131 @@ class AgentOrchestrator:
                                     )
                                 except MCPValidationError as exc:
                                     err_msg = redact_sensitive_text(str(exc))
+                                    is_known_read_only = (
+                                        tc.name in available_tools
+                                        and tc.name not in _MUTATING_TOOLS
+                                    )
+                                    if not is_known_read_only:
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                                "detail": (
+                                                    "Call was rejected before execution "
+                                                    "and did not run."
+                                                ),
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
+
+                                    tool_params = available_tools[tc.name].parameters
+                                    raw_props = (
+                                        tool_params.get("properties")
+                                        if isinstance(tool_params, dict)
+                                        else None
+                                    )
+                                    allowed_args = (
+                                        sorted(raw_props.keys())
+                                        if isinstance(raw_props, dict)
+                                        else []
+                                    )
+                                    attempt = invalid_arg_attempts_by_tool.get(tc.name, 0) + 1
+                                    invalid_arg_attempts_by_tool[tc.name] = attempt
+
+                                    if attempt == 1:
+                                        _record_tool_error(
+                                            tc,
+                                            {
+                                                "outcome": "rejected_before_execution",
+                                                "error": err_msg,
+                                                "allowed_arguments": allowed_args,
+                                                "detail": (
+                                                    "Call was rejected before execution and did "
+                                                    "not run. You may retry this read-only tool "
+                                                    "ONCE using only the exact parameter names "
+                                                    "in allowed_arguments."
+                                                ),
+                                            },
+                                        )
+                                        yield AgentEvent(
+                                            event="tool_error",
+                                            data={
+                                                "tool_call_id": tc.id,
+                                                "tool_name": tc.name,
+                                                "message": err_msg,
+                                                "outcome": "rejected_before_execution",
+                                            },
+                                        )
+                                        continue
+
+                                    # Bounded recovery exhausted: do not keep retrying invalid
+                                    # arguments or stall the user across additional LLM rounds.
                                     _record_tool_error(
                                         tc,
                                         {
                                             "outcome": "rejected_before_execution",
                                             "error": err_msg,
+                                            "allowed_arguments": allowed_args,
                                             "detail": (
-                                                "Call was rejected before execution "
-                                                "and did not run."
+                                                "Repeated invalid arguments for this read-only "
+                                                "tool. Stop retrying and explain the limitation."
                                             ),
                                         },
                                     )
+                                    for leftover in in_flight_batch[in_flight_resolved:]:
+                                        working_messages.append(
+                                            {
+                                                "role": "tool",
+                                                "tool_call_id": leftover.id,
+                                                "tool_name": leftover.name,
+                                                "content": wrap_untrusted_tool_result(
+                                                    leftover.name,
+                                                    {
+                                                        "outcome": "not_started",
+                                                        "error": (
+                                                            "Turn ended after repeated invalid "
+                                                            "arguments for a read-only tool."
+                                                        ),
+                                                    },
+                                                    is_error=True,
+                                                ),
+                                            }
+                                        )
+                                    if allowed_args:
+                                        fallback = (
+                                            f"I could not run `{tc.name}` because the requested "
+                                            f"arguments did not match its supported parameters "
+                                            f"({', '.join(allowed_args)}). Please try a simpler "
+                                            "search—for example, specify a city or dietary filter, "
+                                            "or ask to check a restaurant's menu for dishes under "
+                                            "a specific price."
+                                        )
+                                    else:
+                                        fallback = (
+                                            f"I could not run `{tc.name}` because the requested "
+                                            "arguments did not match its supported schema. Please "
+                                            "try again with a simpler request."
+                                        )
+                                    final_text = fallback
+                                    working_messages.append(
+                                        {"role": "assistant", "content": final_text}
+                                    )
+                                    in_flight_batch = []
+                                    in_flight_resolved = 0
+                                    completed_ok = True
+                                    stop_turn_after_invalid_args = True
+                                    conversation.messages = self._prune_messages(working_messages)
+                                    self._store.touch(conversation)
                                     yield AgentEvent(
                                         event="tool_error",
                                         data={
@@ -915,7 +1031,11 @@ class AgentOrchestrator:
                                             "outcome": "rejected_before_execution",
                                         },
                                     )
-                                    continue
+                                    yield AgentEvent(
+                                        event="assistant_delta",
+                                        data={"content": fallback},
+                                    )
+                                    break
 
                                 # Deterministic confirmation gate for place_order and cancel_order,
                                 # plus G3 same-turn & cross-turn duplicate/uncertain/conflicting guards.
@@ -1963,6 +2083,8 @@ class AgentOrchestrator:
                             if tool_progress_made:
                                 conversation.messages = self._prune_messages(working_messages)
                                 self._store.touch(conversation)
+                            if stop_turn_after_invalid_args:
+                                break
 
                     if completed_ok:
                         conversation.messages = self._prune_messages(working_messages)
